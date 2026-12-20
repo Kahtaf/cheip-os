@@ -8,7 +8,7 @@ guard() {
     v=$(cat "$bat/voltage_now")
     t=$(cat "$bat/temp")
     [ "$(cat "$usb/online")" = 1 ] && [ "$(cat "$usb/health")" = Good ] &&
-    [ "$v" -ge 3200000 ] && [ "$v" -le 4250000 ] &&
+    [ "$v" -gt 0 ] && [ "$v" -le 4250000 ] &&
     [ "$t" -ge 100 ] && [ "$t" -lt 450 ] ||
         { echo "STOP source or battery guard: uV=$v deciC=$t"; exit 1; }
 }
@@ -20,7 +20,7 @@ sample() {
         icl=$(cat "$limit")
         [ "$icl" = "$1" ] || { echo "STOP ICL changed to $icl"; exit 1; }
         i=$(cat "$bat/current_now")
-        echo "ICL=$icl uA=$i uV=$v deciC=$t"
+        echo "phase=$(cat "$usb/charge_type") ICL=$icl uA=$i uV=$v deciC=$t"
         total=$((total + i))
         sleep 1
     done
@@ -32,6 +32,7 @@ restore() {
         echo "CHECK ICL manually: restore failed"
 }
 cat "$usb/usb_type" "$usb/constant_charge_current" "$usb/constant_charge_voltage"
+cat "$usb/status" "$usb/charge_type" "$bat/voltage_now" "$bat/current_now"
 [ "$(cat "$usb/constant_charge_current")" = 1000000 ]
 [ "$(cat "$usb/constant_charge_voltage")" = 4200000 ]
 guard

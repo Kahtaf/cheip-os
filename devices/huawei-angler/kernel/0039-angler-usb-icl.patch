@@ -33,7 +33,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
   * permitting charge. A successful bus transaction need not mean the write
   * was accepted by the peripheral.
   */
-@@ -1608,6 +1612,177 @@
+@@ -1608,6 +1612,199 @@
  	return type == POWER_SUPPLY_USB_TYPE_DCP || type == POWER_SUPPLY_USB_TYPE_CDP;
  }
  
@@ -208,10 +208,42 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
 +	mutex_unlock(&chip->lock);
 +}
 +
++static int smbchg_charge_type(struct smbchg_chip *chip)
++{
++	unsigned int reg;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_CHGR_STS, &reg);
++	if (ret)
++		return ret;
++	if (reg & CHG_HOLD_OFF_BIT)
++		return POWER_SUPPLY_CHARGE_TYPE_NONE;
++	switch ((reg & CHG_TYPE_MASK) >> 1) {
++	case 1:
++		return POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++	case 2:
++		return POWER_SUPPLY_CHARGE_TYPE_FAST;
++	case 3: /* taper, no separate Linux 6.16 enum */
++		return POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++	default:
++		return POWER_SUPPLY_CHARGE_TYPE_NONE;
++	}
++}
++
  static int smbchg_get_property(struct power_supply *psy, enum power_supply_property psp,
  			       union power_supply_propval *val)
  {
-@@ -1635,7 +1810,15 @@
+@@ -1621,6 +1818,9 @@
+ 		break;
+ 	case POWER_SUPPLY_PROP_HEALTH:
+ 		ret = smbchg_get_health(chip);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		ret = smbchg_charge_type(chip);
+ 		break;
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		ret = smbchg_get_status(chip);
+@@ -1635,7 +1835,15 @@
  				  &cmd);
  		if (ret)
  			return ret;
@@ -228,7 +260,15 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  		break;
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
  		ret = chip->fcc;
-@@ -1672,6 +1855,8 @@
+@@ -1656,6 +1864,7 @@
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
+ 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+@@ -1672,6 +1881,8 @@
  	.properties = smbchg_props,
  	.num_properties = ARRAY_SIZE(smbchg_props),
  	.get_property = smbchg_get_property,
@@ -237,7 +277,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  };
  
  static char *smbchg_supplied_to[] = { "battery" };
-@@ -1710,7 +1895,7 @@
+@@ -1710,7 +1921,7 @@
  	chip->icl = limit;
  	if (chip->fv < 3600000 || chip->fv > 4200000 ||
  	    chip->fv > info->voltage_max_design_uv || chip->fv % 20000 ||
@@ -246,7 +286,25 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  		return -EINVAL;
  	fcc = smbchg_current_index(chip->fcc);
  	icl = smbchg_current_index(limit);
-@@ -1780,17 +1965,16 @@
+@@ -1767,11 +1978,13 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Restrict operation to the stock cool-to-warm interval. Leave
+-	 * deeply discharged packs to the boot firmware for recovery.
++	/* CHGR_CFG2 selects automatic precharge-to-fast transition. As in
++	 * stock qpnp-smbcharger, let the PMIC choose the phase at low VBAT.
++	 * Reject invalid telemetry, excessive voltage and unsafe temperature.
+ 	 */
+-	if (temp.intval < 100 || temp.intval >= 450 || uv.intval < 3200000 ||
+-	    uv.intval > chip->fv + 50000)
++	if (uv.intval <= 0)
++		return -ENODATA;
++	if (temp.intval < 100 || temp.intval >= 450 || uv.intval > chip->fv + 50000)
+ 		return -ERANGE;
+ 	return 0;
+ }
+@@ -1780,17 +1993,16 @@
  {
  	struct smbchg_chip *chip = container_of(to_delayed_work(work),
  						 struct smbchg_chip, work);
@@ -274,7 +332,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  	check = ret ?: (online < 0 ? online : 0);
  	if (!check && online)
  		check = smbchg_check_battery(chip);
-@@ -1800,6 +1984,7 @@
+@@ -1800,6 +2012,7 @@
  				     check, ret);
  	if (was_enabled != chip->enabled)
  		dev_info(chip->dev, "charging %s\n", chip->enabled ? "enabled" : "disabled");
@@ -282,7 +340,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  	power_supply_changed(chip->usb_psy);
  	schedule_delayed_work(&chip->work, 10 * HZ);
  }
-@@ -1808,6 +1993,11 @@
+@@ -1808,6 +2021,11 @@
  {
  	struct smbchg_chip *chip = data;
  
@@ -294,7 +352,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  	mod_delayed_work(system_wq, &chip->work, 0);
  	return IRQ_HANDLED;
  }
-@@ -1816,7 +2006,12 @@
+@@ -1816,7 +2034,12 @@
  {
  	struct smbchg_chip *chip = data;
  
@@ -307,7 +365,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  	smbchg_charging_enable(chip, false);
  }
  
-@@ -1875,13 +2070,15 @@
+@@ -1875,13 +2098,15 @@
  	ret = smbchg_init(chip);
  	if (ret)
  		return dev_err_probe(dev, ret, "SMBCHG setup failed\n");
@@ -324,7 +382,7 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  	ret = devm_add_action_or_reset(dev, smbchg_stop, chip);
  	if (ret)
  		return ret;
-@@ -1889,6 +2086,8 @@
+@@ -1889,6 +2114,8 @@
  		irq = platform_get_irq_byname(pdev, irqs[i]);
  		if (irq < 0)
  			return irq;
@@ -343,20 +401,44 @@ See stock huawei-usb.dtsi, tusb320.h and qpnp-smbcharger.c.
  			input-current-limit-microamp = <1000000>;
  		};
  
-@@ -548,3 +549,16 @@
+@@ -548,3 +549,40 @@
  		max-speed = <115200>;
  	};
  };
 +
++/* VN2 TUSB320 EN_N is PM8994 MPP8. Neither D+/D- nor the DRP
++ * role registers need to be changed to read the CC advertisement.
++ */
++&pm8994_mpps {
++	angler_cc_enable: typec-enable-state {
++		pins = "mpp8";
++		function = "digital";
++		input-disable;
++		output-low;
++	};
++};
++
++&tlmm {
++	angler_cc_int: typec-interrupt-state {
++		pins = "gpio108";
++		function = "gpio";
++		input-enable;
++		bias-disable;
++	};
++};
++
 +&blsp1_i2c6 {
++	pinctrl-0 = <&i2c6_default &angler_cc_enable &angler_cc_int>;
++	pinctrl-1 = <&i2c6_sleep &angler_cc_enable &angler_cc_int>;
 +	/delete-property/ dmas;
 +	/delete-property/ dma-names;
 +	clock-frequency = <100000>;
 +	status = "okay";
 +
-+	/* Read-only CC status. Leave bootloader enable and role intact. */
++	/* INT_N is active low. The charger polls, without acknowledging IRQs. */
 +	angler_cc: typec@60 {
 +		compatible = "huawei,tusb320";
 +		reg = <0x60>;
++		interrupts-extended = <&tlmm 108 IRQ_TYPE_EDGE_FALLING>;
 +	};
 +};
