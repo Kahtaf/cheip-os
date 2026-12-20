@@ -1,0 +1,95 @@
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -1146,13 +1146,17 @@
+ 	return 0;
+ }
+ 
+-static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
++static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
+ {
+ 	u32 cfg = readl_relaxed(ctrl->ngd->base);
+ 
+ 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
+-		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP)
+-		qcom_slim_ngd_init_dma(ctrl);
++		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
++		int ret = qcom_slim_ngd_init_dma(ctrl);
++
++		if (ret)
++			return ret;
++	}
+ 
+ 	/* By default enable message queues */
+ 	cfg |= NGD_CFG_RX_MSGQ_EN;
+@@ -1163,6 +1167,7 @@
+ 		cfg |= NGD_CFG_ENABLE;
+ 
+ 	writel_relaxed(cfg, ctrl->ngd->base);
++	return 0;
+ }
+ 
+ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
+@@ -1193,6 +1198,17 @@
+ 	/* Version info in 16 MSbits */
+ 	ctrl->ver >>= 16;
+ 
++	if (of_device_is_compatible(ctrl->dev->of_node, "qcom,msm8994-slim-ngd")) {
++		u32 pipe;
++
++		if (!ctrl->ver)
++			return dev_err_probe(ctrl->dev, -ENODEV, "legacy NGD layout\n");
++		pipe = (readl_relaxed(ngd->base + NGD_STATUS) >> 2) & 0x3f;
++		dev_info(ctrl->dev, "NGD version %#x RX pipe %u TX pipe %u\n",
++			 ctrl->ver, pipe, pipe + 1);
++		if (pipe != 3)
++			return -EINVAL;
++	}
+ 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+ 	if (laddr & NGD_LADDR) {
+ 		/*
+@@ -1203,8 +1219,7 @@
+ 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
+ 			return 0;
+ 		}
+-		qcom_slim_ngd_setup(ctrl);
+-		return 0;
++		return qcom_slim_ngd_setup(ctrl);
+ 	}
+ 
+ 	/*
+@@ -1218,7 +1233,9 @@
+ 
+ 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
+ 				ngd->base + NGD_RX_MSGQ_CFG);
+-	qcom_slim_ngd_setup(ctrl);
++	ret = qcom_slim_ngd_setup(ctrl);
++	if (ret)
++		return ret;
+ 
+ 	time_left = wait_for_completion_timeout(&ctrl->reconf, HZ);
+ 	if (!time_left) {
+@@ -1321,7 +1338,7 @@
+ 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
+@@ -1338,9 +1355,13 @@
+ 		complete(&ctrl->qmi.qmi_comp);
+ 		if (!pm_runtime_enabled(ctrl->ctrl.dev) ||
+ 			 !pm_runtime_suspended(ctrl->ctrl.dev))
+-			qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
++			ret = qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
+ 		else
+-			pm_runtime_resume(ctrl->ctrl.dev);
++			ret = pm_runtime_resume(ctrl->ctrl.dev);
++		if (ret < 0) {
++			qcom_slim_qmi_exit(ctrl);
++			return dev_err_probe(ctrl->dev, ret, "NGD resume failed\n");
++		}
+ 
+ 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
+ 		pm_runtime_put(ctrl->ctrl.dev);

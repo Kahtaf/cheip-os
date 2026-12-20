@@ -1,0 +1,252 @@
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -47,6 +47,12 @@
+ 				NGD_INT_DEV_ERR | NGD_INT_TX_MSG_SENT | \
+ 				NGD_INT_RX_MSG_RCVD)
+ 
++/* MSM8994 direct message windows, relative to the selected NGD. */
++#define NGD_TX_MSG		0x30
++#define NGD_RX_MSG		0x70
++#define NGD_TX_ERRORS		(NGD_INT_TX_NACKED_2 | NGD_INT_MSG_BUF_CONTE | \
++				 NGD_INT_MSG_TX_INVAL | NGD_INT_DEV_ERR)
++
+ /* Slimbus QMI service */
+ #define SLIMBUS_QMI_SVC_ID	0x0301
+ #define SLIMBUS_QMI_SVC_V1	1
+@@ -160,6 +166,11 @@
+ 	struct work_struct m_work;
+ 	struct work_struct ngd_up_work;
+ 	int diag_irq;
++	struct completion pio_done;
++	int pio_result;
++	bool pio_pending;
++	bool pio_failed;
++	bool pio_registered;
+ 	bool diag_started;
+ 	bool diag_irq_enabled;
+ 	bool diag_irq_seen;
+@@ -777,6 +788,73 @@
+ 	return ret;
+ }
+ 
++/* One direct TX at a time under tx_lock. Keep completion storage alive
++ * after a timeout and reject further sends until the next diagnostic boot.
++ */
++static int angler_ngd_send(struct qcom_slim_ngd_ctrl *ctrl, u32 *buf, int len)
++{
++	unsigned long flags;
++	int i;
++
++	if (ctrl->pio_failed || READ_ONCE(ctrl->diag_irq_stopped))
++		return -EIO;
++
++	pr_emerg("Angler NGD PIO TX len=%d mc=%#x\n", len,
++		 (unsigned int)SLIM_HEADER_GET_MC(((u8 *)buf)[1]));
++	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
++	reinit_completion(&ctrl->pio_done);
++	ctrl->pio_pending = true;
++	for (i = 0; i < DIV_ROUND_UP(len, 4); i++)
++		writel(buf[i], ctrl->ngd->base + NGD_TX_MSG + 4 * i);
++	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
++
++	if (!wait_for_completion_timeout(&ctrl->pio_done, HZ)) {
++		ctrl->pio_failed = true;
++		pr_emerg("Angler NGD PIO TX timed out\n");
++		return -ETIMEDOUT;
++	}
++	return ctrl->pio_result;
++}
++
++static void angler_ngd_irq(struct qcom_slim_ngd_ctrl *ctrl, u32 stat)
++{
++	void __iomem *base = ctrl->ngd->base;
++	u32 rx[SLIM_MSGQ_BUF_LEN / 4] = {};
++	u8 *buf = (u8 *)rx;
++	int i, len = 0;
++
++	/* Read the entire window before acknowledging RX. The length field
++	 * is five bits, so even the longest message fits in rx.
++	 */
++	if (stat & NGD_INT_RX_MSG_RCVD) {
++		rx[0] = readl(base + NGD_RX_MSG);
++		len = SLIM_HEADER_GET_RL(buf[0]);
++		for (i = 1; i < DIV_ROUND_UP(len, 4); i++)
++			rx[i] = readl(base + NGD_RX_MSG + 4 * i);
++	}
++	writel(stat, base + NGD_INT_CLR);
++	readl(base + NGD_INT_STAT);
++	if (stat & (NGD_INT_TX_MSG_SENT | NGD_TX_ERRORS)) {
++		spin_lock(&ctrl->tx_buf_lock);
++		if (ctrl->pio_pending) {
++			ctrl->pio_pending = false;
++			ctrl->pio_result = stat & NGD_TX_ERRORS ? -EIO : 0;
++			pr_emerg("Angler NGD PIO TX IRQ=%#x\n", stat);
++			complete(&ctrl->pio_done);
++		}
++		spin_unlock(&ctrl->tx_buf_lock);
++	}
++	if (stat & NGD_INT_RX_MSG_RCVD) {
++		pr_emerg("Angler NGD PIO RX len=%d mt=%u mc=%#x\n", len,
++			 (unsigned int)SLIM_HEADER_GET_MT(buf[0]),
++			 (unsigned int)SLIM_HEADER_GET_MC(buf[1]));
++		if (len >= 4 && (smp_load_acquire(&ctrl->pio_registered) ||
++		    (SLIM_HEADER_GET_MT(buf[0]) == SLIM_MSG_MT_SRC_REFERRED_USER &&
++		     SLIM_HEADER_GET_MC(buf[1]) == SLIM_USR_MC_MASTER_CAPABILITY)))
++			qcom_slim_ngd_rx(ctrl, buf);
++	}
++}
++
+ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
+ {
+ 	struct qcom_slim_ngd_ctrl *ctrl = d;
+@@ -829,7 +907,10 @@
+ 		dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
+ 	}
+ 
+-	writel(stat, base + NGD_INT_CLR);
++	if (ctrl->diag_irq)
++		angler_ngd_irq(ctrl, stat);
++	else
++		writel(stat, base + NGD_INT_CLR);
+ 	if (first) {
+ 		pr_emerg("Angler NGD first IRQ CLR written\n");
+ 		pr_emerg("Angler NGD first IRQ post-clear STAT=%#x\n",
+@@ -849,6 +930,7 @@
+ 	unsigned long time_left;
+ 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
+ 	u8 rbuf[SLIM_MSGQ_BUF_LEN];
++	u32 direct[SLIM_MSGQ_BUF_LEN / 4] = {};
+ 	u32 *pbuf;
+ 	u8 *puc;
+ 	u8 la = txn->la;
+@@ -868,7 +950,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
++	pbuf = ctrl->diag_irq ? direct :
++		qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
+ 	if (!pbuf) {
+ 		dev_err(ctrl->dev, "Message buffer unavailable\n");
+ 		return -ENOMEM;
+@@ -942,6 +1025,16 @@
+ 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
+ 
+ 	mutex_lock(&ctrl->tx_lock);
++	if (ctrl->diag_irq) {
++		ret = angler_ngd_send(ctrl, pbuf, txn->rl);
++		if (ret) {
++			if (usr_msg)
++				slim_free_txn_tid(sctrl, txn);
++			mutex_unlock(&ctrl->tx_lock);
++			return ret;
++		}
++		goto sent;
++	}
+ 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
+ 	if (ret) {
+ 		mutex_unlock(&ctrl->tx_lock);
+@@ -956,6 +1049,7 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
++sent:
+ 	if (usr_msg) {
+ 		time_left = wait_for_completion_timeout(&done, HZ);
+ 		if (!time_left) {
+@@ -1182,6 +1276,8 @@
+ 		return -ENXIO;
+ 
+ 	*laddr = rbuf[6];
++	if (((struct qcom_slim_ngd_ctrl *)dev_get_drvdata(ctrl->dev))->diag_irq)
++		pr_emerg("Angler NGD PIO logical address=%#x\n", *laddr);
+ 
+ 	return ret;
+ }
+@@ -1213,6 +1309,16 @@
+ 		pr_emerg("Angler NGD reading CFG\n");
+ 	}
+ 	cfg = readl_relaxed(ctrl->ngd->base);
++	if (ctrl->diag_irq) {
++		cfg &= ~(NGD_CFG_RX_MSGQ_EN | NGD_CFG_TX_MSGQ_EN);
++		cfg |= NGD_CFG_ENABLE;
++		pr_emerg("Angler NGD PIO bypass BAM, writing CFG=%#x\n", cfg);
++		writel(cfg, ctrl->ngd->base);
++		cfg = readl(ctrl->ngd->base);
++		pr_emerg("Angler NGD PIO CFG readback=%#x\n", cfg);
++		return (cfg & (NGD_CFG_RX_MSGQ_EN | NGD_CFG_TX_MSGQ_EN |
++			       NGD_CFG_ENABLE)) == NGD_CFG_ENABLE ? 0 : -EIO;
++	}
+ 
+ 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
+ 		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+@@ -1313,14 +1419,11 @@
+ 	if (ctrl->diag_irq)
+ 		pr_emerg("Angler NGD programming INT_EN\n");
+ 	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
+-	if (ctrl->diag_irq)
+-		pr_emerg("Angler NGD INT_EN written, reading RX_MSGQ_CFG\n");
+-	rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
+-
+-	if (ctrl->diag_irq)
+-		pr_emerg("Angler NGD writing RX_MSGQ_CFG\n");
+-	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
+-				ngd->base + NGD_RX_MSGQ_CFG);
++	if (!ctrl->diag_irq) {
++		rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
++		writel_relaxed(rx_msgq | SLIM_RX_MSGQ_TIMEOUT_VAL,
++			       ngd->base + NGD_RX_MSGQ_CFG);
++	}
+ 	ret = qcom_slim_ngd_setup(ctrl);
+ 	if (ret)
+ 		return ret;
+@@ -1371,11 +1474,11 @@
+ 	txn.msg = &msg;
+ 	txn.msg->wbuf = wbuf;
+ 	txn.msg->num_bytes = 4;
+-	txn.rl = 8;
+ 
+ 	dev_info(ctrl->dev, "SLIM SAT: Rcvd master capability\n");
+ 
+ capability_retry:
++	txn.rl = 8; /* xfer_msg consumes the length byte on each attempt */
+ 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
+ 	if (!ret) {
+ 		if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
+@@ -1384,7 +1487,7 @@
+ 			dev_err(ctrl->dev, "unexpected state:%d\n",
+ 						ctrl->state);
+ 
+-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
++		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN && !ctrl->diag_irq)
+ 			qcom_slim_ngd_notify_slaves(ctrl);
+ 
+ 	} else if (ret == -EIO) {
+@@ -1460,6 +1563,8 @@
+ 			return ret;
+ 		}
+ 
++		if (ctrl->diag_irq)
++			smp_store_release(&ctrl->pio_registered, true);
+ 		dev_info(ctrl->dev, "SLIM controller Registered\n");
+ 	} else {
+ 		qcom_slim_qmi_exit(ctrl);
+@@ -1773,8 +1878,8 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (IS_ENABLED(CONFIG_SND_SOC_ANGLER_DIAG) &&
+-	    of_device_is_compatible(dev->of_node, "qcom,msm8994-slim-ngd"))
++	/* Avoid the hanging BAM path even without diagnostic pstore. */
++	if (of_device_is_compatible(dev->of_node, "qcom,msm8994-slim-ngd"))
+ 		ctrl->diag_irq = ret;
+ 	ret = devm_request_irq(dev, ret, qcom_slim_ngd_interrupt,
+ 			       IRQF_TRIGGER_HIGH | (ctrl->diag_irq ? IRQF_NO_AUTOEN : 0),
+@@ -1803,6 +1908,7 @@
+ 	mutex_init(&ctrl->tx_lock);
+ 	mutex_init(&ctrl->ssr_lock);
+ 	spin_lock_init(&ctrl->tx_buf_lock);
++	init_completion(&ctrl->pio_done);
+ 	init_completion(&ctrl->reconf);
+ 	init_completion(&ctrl->qmi.qmi_comp);
+ 	init_completion(&ctrl->qmi_up);

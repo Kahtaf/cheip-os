@@ -1,0 +1,188 @@
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -162,6 +162,10 @@
+ 	int diag_irq;
+ 	bool diag_started;
+ 	bool diag_irq_enabled;
++	bool diag_irq_seen;
++	bool diag_irq_stopped;
++	unsigned int diag_burst;
++	u64 diag_window_ns;
+ 	struct workqueue_struct *mwq;
+ 	struct completion qmi_up;
+ 	spinlock_t tx_buf_lock;
+@@ -669,7 +673,11 @@
+ 		desc->desc->callback_param = desc;
+ 		desc->desc->cookie = dmaengine_submit(desc->desc);
+ 	}
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD issuing BAM RX descriptors\n");
+ 	dma_async_issue_pending(ctrl->dma_rx_channel);
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD BAM RX issued\n");
+ 
+ 	return 0;
+ }
+@@ -679,6 +687,8 @@
+ 	struct device *dev = ctrl->dev;
+ 	int ret, size;
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD requesting BAM RX\n");
+ 	ctrl->dma_rx_channel = dma_request_chan(dev, "rx");
+ 	if (IS_ERR(ctrl->dma_rx_channel)) {
+ 		dev_err(dev, "Failed to request RX dma channel");
+@@ -688,6 +698,8 @@
+ 	}
+ 
+ 	size = QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN;
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD BAM RX acquired, allocating buffers\n");
+ 	ctrl->rx_base = dma_alloc_coherent(dev, size, &ctrl->rx_phys_base,
+ 					   GFP_KERNEL);
+ 	if (!ctrl->rx_base) {
+@@ -695,6 +707,8 @@
+ 		goto rel_rx;
+ 	}
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD posting BAM RX\n");
+ 	ret = qcom_slim_ngd_post_rx_msgq(ctrl);
+ 	if (ret) {
+ 		dev_err(dev, "post_rx_msgq() failed 0x%x\n", ret);
+@@ -717,6 +731,8 @@
+ 	int ret = 0;
+ 	int size;
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD requesting BAM TX\n");
+ 	ctrl->dma_tx_channel = dma_request_chan(dev, "tx");
+ 	if (IS_ERR(ctrl->dma_tx_channel)) {
+ 		dev_err(dev, "Failed to request TX dma channel");
+@@ -764,15 +780,48 @@
+ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
+ {
+ 	struct qcom_slim_ngd_ctrl *ctrl = d;
+-	void __iomem *base = ctrl->ngd->base;
++	void __iomem *base;
++	bool first = false;
+ 	u32 stat;
+ 
++	/* Only the diagnostic NGD IRQ uses this guard. Count even when
++	 * suspended or status is zero, before any potentially stalled MMIO.
++	 */
++	if (ctrl->diag_irq) {
++		u64 now = ktime_get_mono_fast_ns();
++
++		if (READ_ONCE(ctrl->diag_irq_stopped))
++			return IRQ_HANDLED;
++		if (!ctrl->diag_irq_seen) {
++			first = true;
++			ctrl->diag_irq_seen = true;
++			pr_emerg("Angler NGD first IRQ %d entered\n", irq);
++		}
++		if (first || now - ctrl->diag_window_ns >= 100 * NSEC_PER_MSEC) {
++			ctrl->diag_window_ns = now;
++			ctrl->diag_burst = 0;
++		}
++		if (++ctrl->diag_burst >= 64) {
++			disable_irq_nosync(irq);
++			WRITE_ONCE(ctrl->diag_irq_stopped, true);
++			pr_emerg("Angler NGD IRQ %d masked: 64 entries in 100 ms\n", irq);
++			return IRQ_HANDLED;
++		}
++	}
++	base = ctrl->ngd->base;
++
+ 	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
++		if (first)
++			pr_emerg("Angler NGD first IRQ suspended, skipping MMIO\n");
+ 		dev_warn_once(ctrl->dev, "Interrupt received while suspended\n");
+ 		return IRQ_NONE;
+ 	}
+ 
++	if (first)
++		pr_emerg("Angler NGD first IRQ reading STAT\n");
+ 	stat = readl(base + NGD_INT_STAT);
++	if (first)
++		pr_emerg("Angler NGD first IRQ STAT=%#x, clearing\n", stat);
+ 
+ 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
+ 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
+@@ -781,6 +830,11 @@
+ 	}
+ 
+ 	writel(stat, base + NGD_INT_CLR);
++	if (first) {
++		pr_emerg("Angler NGD first IRQ CLR written\n");
++		pr_emerg("Angler NGD first IRQ post-clear STAT=%#x\n",
++			 readl(base + NGD_INT_STAT));
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1151,7 +1205,14 @@
+ 
+ static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
+ {
+-	u32 cfg = readl_relaxed(ctrl->ngd->base);
++	u32 cfg;
++
++	if (ctrl->diag_irq) {
++		if (READ_ONCE(ctrl->diag_irq_stopped))
++			return -EIO;
++		pr_emerg("Angler NGD reading CFG\n");
++	}
++	cfg = readl_relaxed(ctrl->ngd->base);
+ 
+ 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
+ 		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+@@ -1169,7 +1230,11 @@
+ 	if (!(cfg & NGD_CFG_ENABLE))
+ 		cfg |= NGD_CFG_ENABLE;
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD DMA ready, writing CFG=%#x\n", cfg);
+ 	writel_relaxed(cfg, ctrl->ngd->base);
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD CFG written\n");
+ 	return 0;
+ }
+ 
+@@ -1214,12 +1279,19 @@
+ 		if (pipe != 3)
+ 			return -EINVAL;
+ 		if (ctrl->diag_irq && !ctrl->diag_irq_enabled) {
+-			dev_notice(ctrl->dev, "Angler NGD enabling IRQ before DMA\n");
++			pr_emerg("Angler NGD enable_irq(%d) begin\n", ctrl->diag_irq);
+ 			enable_irq(ctrl->diag_irq);
+ 			ctrl->diag_irq_enabled = true;
++			pr_emerg("Angler NGD enable_irq returned, settling 20 ms\n");
++			msleep(20);
++			if (READ_ONCE(ctrl->diag_irq_stopped))
++				return -EIO;
++			pr_emerg("Angler NGD IRQ settled, reading STATUS\n");
+ 		}
+ 	}
+ 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD STATUS=%#x\n", laddr);
+ 	if (laddr & NGD_LADDR) {
+ 		/*
+ 		 * external MDM restart case where ADSP itself was active framer
+@@ -1238,9 +1310,15 @@
+ 	 */
+ 	reinit_completion(&ctrl->reconf);
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD programming INT_EN\n");
+ 	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD INT_EN written, reading RX_MSGQ_CFG\n");
+ 	rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
+ 
++	if (ctrl->diag_irq)
++		pr_emerg("Angler NGD writing RX_MSGQ_CFG\n");
+ 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
+ 				ngd->base + NGD_RX_MSGQ_CFG);
+ 	ret = qcom_slim_ngd_setup(ctrl);

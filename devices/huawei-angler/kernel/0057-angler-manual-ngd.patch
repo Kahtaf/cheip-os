@@ -1,0 +1,143 @@
+--- a/arch/arm64/boot/dts/qcom/angler-audio.dtsi
++++ b/arch/arm64/boot/dts/qcom/angler-audio.dtsi
+@@ -103,3 +103,32 @@
+ 		};
+ 	};
+ };
++
++&soc {
++	angler_bam: dma-controller@fe104000 {
++		compatible = "qcom,bam-v1.7.0";
++		qcom,controlled-remotely;
++		reg = <0xfe104000 0x20000>;
++		num-channels = <31>;
++		interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
++		#dma-cells = <1>;
++		qcom,ee = <1>;
++		qcom,num-ees = <2>;
++	};
++
++	slim-ngd@fe12f000 {
++		compatible = "qcom,msm8994-slim-ngd", "qcom,slim-ngd-v1.5.0";
++		reg = <0xfe12f000 0x2c000>;
++		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
++		dmas = <&angler_bam 3>, <&angler_bam 4>;
++		dma-names = "rx", "tx";
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		slim@1 {
++			reg = <1>;
++			#address-cells = <2>;
++			#size-cells = <0>;
++		};
++	};
++};
+--- a/drivers/slimbus/qcom-ngd-ctrl.c
++++ b/drivers/slimbus/qcom-ngd-ctrl.c
+@@ -159,6 +159,9 @@
+ 	struct completion reconf;
+ 	struct work_struct m_work;
+ 	struct work_struct ngd_up_work;
++	int diag_irq;
++	bool diag_started;
++	bool diag_irq_enabled;
+ 	struct workqueue_struct *mwq;
+ 	struct completion qmi_up;
+ 	spinlock_t tx_buf_lock;
+@@ -1194,6 +1197,8 @@
+ 		}
+ 	}
+ 
++	if (ctrl->diag_irq)
++		dev_notice(ctrl->dev, "Angler NGD QMI power OK, reading version\n");
+ 	ctrl->ver = readl_relaxed(ctrl->base);
+ 	/* Version info in 16 MSbits */
+ 	ctrl->ver >>= 16;
+@@ -1208,6 +1213,11 @@
+ 			 ctrl->ver, pipe, pipe + 1);
+ 		if (pipe != 3)
+ 			return -EINVAL;
++		if (ctrl->diag_irq && !ctrl->diag_irq_enabled) {
++			dev_notice(ctrl->dev, "Angler NGD enabling IRQ before DMA\n");
++			enable_irq(ctrl->diag_irq);
++			ctrl->diag_irq_enabled = true;
++		}
+ 	}
+ 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+ 	if (laddr & NGD_LADDR) {
+@@ -1485,6 +1495,38 @@
+ 	mutex_unlock(&ctrl->ssr_lock);
+ }
+ 
++/* Diagnostic modules can be loaded after the lpass SSR notification. */
++static ssize_t angler_start_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
++	int ret;
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	if (!wait_for_completion_timeout(&ctrl->qmi_up, 3 * HZ))
++		return dev_err_probe(dev, -ETIMEDOUT, "SLIM QMI service absent\n");
++	mutex_lock(&ctrl->ssr_lock);
++	if (ctrl->diag_started) {
++		mutex_unlock(&ctrl->ssr_lock);
++		return -EALREADY;
++	}
++	ctrl->diag_started = true;
++	dev_notice(dev, "Angler NGD QMI select begin\n");
++	ret = qcom_slim_ngd_enable(ctrl, true);
++	dev_notice(dev, "Angler NGD enable returned %d\n", ret);
++	mutex_unlock(&ctrl->ssr_lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(angler_start);
++
++static struct attribute *angler_attrs[] = {
++	&dev_attr_angler_start.attr,
++	NULL,
++};
++static const struct attribute_group angler_group = { .attrs = angler_attrs };
++
+ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
+ 					unsigned long action)
+ {
+@@ -1503,7 +1545,8 @@
+ 		break;
+ 	case QCOM_SSR_AFTER_POWERUP:
+ 	case SERVREG_SERVICE_STATE_UP:
+-		schedule_work(&ctrl->ngd_up_work);
++		if (!ctrl->diag_irq)
++			schedule_work(&ctrl->ngd_up_work);
+ 		break;
+ 	default:
+ 		break;
+@@ -1617,6 +1660,11 @@
+ 		goto wq_err;
+ 	}
+ 
++	if (ctrl->diag_irq) {
++		ret = devm_device_add_group(dev, &angler_group);
++		if (ret)
++			goto wq_err;
++	}
+ 	return 0;
+ wq_err:
+ 	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
+@@ -1647,8 +1695,12 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (IS_ENABLED(CONFIG_SND_SOC_ANGLER_DIAG) &&
++	    of_device_is_compatible(dev->of_node, "qcom,msm8994-slim-ngd"))
++		ctrl->diag_irq = ret;
+ 	ret = devm_request_irq(dev, ret, qcom_slim_ngd_interrupt,
+-			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
++			       IRQF_TRIGGER_HIGH | (ctrl->diag_irq ? IRQF_NO_AUTOEN : 0),
++			       "slim-ngd", ctrl);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
+ 
