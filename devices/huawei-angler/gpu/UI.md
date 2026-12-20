@@ -1,6 +1,6 @@
 # Cheip on the A430 and simpledrm
 
-On one ANGLER-VN2, the [DRM test](README.md) completed CP_ME_INIT, CP_NOP and CP_MEM_WRITE at 180 MHz with both interrupts, the expected scratch value and all 1023 guards intact. This next stage needs hardware verification. The fixed clock and power votes have no thermal throttling. Keep tests supervised until the watchdog and fallback have been verified on this build.
+On one ANGLER-VN2, the [DRM test](README.md) completed CP_ME_INIT, CP_NOP and CP_MEM_WRITE at 180 MHz with both interrupts, the expected scratch value and all 1023 guards intact. The first UI trial passed both pixel tests on FD430, reported OpenGL ES 3.0 with Mesa 26.3.2 and ran FemtoVG on the same shell PID with zero failed starts. The combined peripheral build still needs a hardware trial. The fixed clock and power votes have no thermal throttling. Keep tests supervised until the watchdog and fallback have been verified on this build.
 
 ## Build
 
@@ -11,14 +11,14 @@ docker run --rm -v "$PWD":/src -w /src -e GPU_UI=1 -e OUT=/src/devices/huawei-an
     alpine:3.22 sh devices/huawei-angler/build.sh
 ~~~
 
-This profile applies kernel patches 0001 through 0023 for board 8023. It retains the original display, touch, A53 helpers, Wi-Fi firmware and watchdog. It excludes subsequent peripheral experiments. The normal build without GPU_UI stays available.
+This profile applies patches 0001 through 0023, 0030 through 0035 and 0040 through 0041 for board 8023. It includes the PM8994 RTC, PMI8994 vibrator and RGB indicator, BCM4358 Bluetooth with the ROM fallback and the [stage 1 camera ID diagnostic](../camera-stage1.md). The three camera modules are in /angler-gpu/camera for manual loading after USB is ready. The build excludes CAMSS streaming and ADSP audio experiments. The signed regulatory database and Wi-Fi firmware remain in the image. The normal build without GPU_UI stays available.
 
-Use the installed [Angler rootfs](../README.md) with its CPU hook, current cheip-session, scale factor 2 and USB shell. Mesa must supply freedreno for A4xx and KMSRO. On postmarketOS edge the package set is `mesa-dri-gallium mesa-egl mesa-gbm mesa-gles libdrm mesa-utils`. The cached rootfs already includes these. The shell uses Slint's LinuxKMS backend directly.
+Use the installed [Angler rootfs](../README.md) with the updated /init and /usr/local/sbin/angler-rtc for wall clock restore and save, the A53 CPU hook, current cheip-session, scale factor 2 and USB shell. Mesa must supply freedreno for A4xx and KMSRO. On postmarketOS edge the package set is `mesa-dri-gallium mesa-egl mesa-gbm mesa-gles libdrm mesa-utils`. The cached rootfs already includes these. The shell uses Slint's LinuxKMS backend directly.
 
 * `gpu-ui-test.img` mounts userdata read-only with journal replay disabled. A RAM overlay holds changes. The test runs eglinfo on GBM after both shader tests and starts a 150-second reset timer during pre-init.
 * `boot.img` mounts userdata normally and allows persistent changes. It uses the installed rootfs timeout policy. Use this only after the overlay works.
 
-Use lk2nd and the 127-second PMIC watchdog before RAM boot. Never flash either image. Use a trusted cable and host because the development rootfs exposes a root shell. The [mount stage](ui-mount) makes a temporary copy of the installed init, runs the GPU checks after USB and watchdog setup, and bind-mounts matching CPU helpers for this boot. The writable image may leave an empty /angler-gpu mount point. The normal shell, session, GPU modules and firmware files on disk are unchanged.
+Use lk2nd and the 127-second PMIC watchdog before RAM boot. Never flash either image. Use a trusted cable and host because the development rootfs exposes a root shell. The [mount stage](ui-mount) makes a temporary copy of the installed init, runs the GPU checks after USB and watchdog setup, and bind-mounts matching CPU helpers for this boot. No CPU module push is needed on a rootfs with both existing files in /usr/local/lib/angler. Matching angler_mx.ko and angler_s8.ko are also available beside boot.img. The writable image may leave an empty /angler-gpu mount point. The normal shell, session, GPU modules and firmware files on disk are unchanged.
 
 ## Observe the overlay boot
 
@@ -35,7 +35,7 @@ cat /angler-gpu/sample
 
 The [probe](gles.c) checks an offscreen triangle on renderD128 and another triangle on a simpledrm GBM window. It creates and removes an XRGB8888 framebuffer without modesetting. Both must report FD430 or Adreno 430. Slint then presents through simpledrm while the original MDP scaler and 60 Hz kick continue running. The GPU IOVA is never programmed into the display pipes.
 
-Require both readbacks, the same shell PID with DRM master on card0, an open renderD128, 720x1280 active, `SLINT_BACKEND=linuxkms-femtovg`, the FemtoVG OpenGL log, a stable gpu-ui-started timestamp and gpu-ui-fails=0. Confirm A53 nominal 1555.200 MHz, wlan0, configured USB and watchdog. The markers alone do not identify the renderer.
+Require both readbacks, the same shell PID with DRM master on card0, an open renderD128, 720x1280 active, `SLINT_BACKEND=linuxkms-femtovg`, the FemtoVG OpenGL log, a stable gpu-ui-started timestamp and gpu-ui-fails=0. Confirm A53 nominal 1555.200 MHz, wlan0, configured USB and watchdog. The markers alone do not identify the renderer. The collector ignores old log bytes from earlier boots. The gl-first-seen value is the uptime when this PID first reported GL to the sampler, with two-second sampling precision.
 
 ## Fallback
 

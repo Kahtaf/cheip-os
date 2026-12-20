@@ -16,9 +16,11 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Power key, USB | USB gadget: network and a serial console |
 | Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
 
-[Adreno 430](gpu/README.md) passed two DRM submissions and GPU memory readback. The [GPU UI profile](gpu/UI.md) tests Slint through Mesa with the existing display and a software fallback.
+[Adreno 430](gpu/README.md) passed two DRM submissions and GPU memory readback. The [GPU UI profile](gpu/UI.md) ran Slint through Mesa freedreno and simpledrm on VN2. It includes a software fallback.
 
-Missing: Bluetooth, audio, modem, camera, brightness,
+The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth controller with ROM LE discovery. [Front camera identification](camera-stage1.md) is a manual test. The three matching modules are built in the camera subdirectory of the output.
+
+Missing: audio, modem, camera streaming, brightness,
 suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
 estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 
