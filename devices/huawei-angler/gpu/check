@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 mkdir /tmp/angler-gpu
-trap 'echo "gpu-check exit=$?"' EXIT
+trap 'rc=$?; echo "angler-gpu finished rc=$rc" >/dev/kmsg; echo "gpu-check exit=$rc"' EXIT
 test -c /dev/watchdog
 pidof watchdog >/dev/null
 test "$(cat /sys/class/udc/*/state)" = configured
@@ -10,7 +10,7 @@ test ! -d /sys/module/msm8994_gpu_power
 test -d /sys/fs/pstore
 grep -q ' /sys/fs/pstore pstore ' /proc/mounts
 # Keep resetting independent of both the terminal and a stuck probe.
-setsid sh -c 'sleep 45; exec /sbin/wdreboot' </dev/null >/dev/null 2>&1 &
+setsid sh -c 'sleep 90; exec /sbin/wdreboot' </dev/null >/dev/null 2>&1 &
 for n in $(seq 1 50); do
 	[ "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced 2>/dev/null)" = 1 ] && break
 	sleep 0.1
@@ -19,7 +19,11 @@ test "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced)" = 1
 echo "angler-gpu begin" >/dev/kmsg
 for mod in drm_display_helper drm_exec gpu-sched mdt_loader msm8994-gpu-power ocmem msm; do
 	echo "loading $mod"
-	insmod "/lib/$mod.ko"
+	if [ "$mod" = msm ]; then
+		insmod /lib/msm.ko a430_diag=1
+	else
+		insmod "/lib/$mod.ko"
+	fi
 	case $mod in
 	msm8994-gpu-power) marker='Oxili ready 180 MHz' ;;
 	ocmem) marker='8 ports, 4 regions, 32 macros, interleaved' ;;

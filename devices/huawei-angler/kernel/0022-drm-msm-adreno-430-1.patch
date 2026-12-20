@@ -5,7 +5,8 @@ Use the GPU node for SRAM lookup. Require graphics memory and an
 IOMMU address space for this revision, including headless mode with
 simpledrm. Offset zero is valid. The shared supplier holds the EBI and
 OCMEMGX votes. Bound the SP/TP transition before loading microcode.
-Keep the first fixed OPP active for this opt-in target.
+Keep the first fixed OPP active for this opt-in target. Enable CP and
+fence diagnostics only when the test requests a430_diag=1.
 
 --- a/drivers/gpu/drm/msm/adreno/a4xx_catalog.c
 +++ b/drivers/gpu/drm/msm/adreno/a4xx_catalog.c
@@ -90,17 +91,122 @@ Keep the first fixed OPP active for this opt-in target.
  #include "a4xx_gpu.h"
  
  #define A4XX_INT0_MASK \
-@@ -340,6 +341,9 @@
- 	gpu_write(gpu, REG_A4XX_CP_PFP_UCODE_ADDR, 0);
+@@ -21,6 +22,60 @@
+ extern bool hang_debug;
+ static void a4xx_dump(struct msm_gpu *gpu);
+ static bool a4xx_idle(struct msm_gpu *gpu);
++
++/* Opt-in only for the disposable two-submit VN2 test. */
++static bool a430_diag;
++module_param(a430_diag, bool, 0400);
++MODULE_PARM_DESC(a430_diag, "Trace A430.1 CP startup and fence progress");
++
++static bool a430_tracing(struct msm_gpu *gpu)
++{
++	return a430_diag && to_adreno_gpu(gpu)->chip_id == 0x04030001;
++}
++
++static void a430_snapshot(struct msm_gpu *gpu, const char *phase, u32 seqno)
++{
++	struct msm_ringbuffer *ring = gpu->rb[0];
++
++	dev_info(&gpu->pdev->dev,
++		 "A430 %s rptr=%u wptr=%u sw_wptr=%u RBBM_STATUS=%08x INT=%08x seqno=%u fence=%u\n",
++		 phase, gpu_read(gpu, REG_A4XX_CP_RB_RPTR),
++		 gpu_read(gpu, REG_A4XX_CP_RB_WPTR), get_wptr(ring),
++		 gpu_read(gpu, REG_A4XX_RBBM_STATUS),
++		 gpu_read(gpu, REG_A4XX_RBBM_INT_0_STATUS),
++		 seqno, ring->memptrs->fence);
++}
++
++static bool a430_wait_me(struct msm_gpu *gpu)
++{
++	struct msm_ringbuffer *ring = gpu->rb[0];
++	u32 rptr;
++	bool idle;
++
++	a430_snapshot(gpu, "CP_ME_INIT flushed", 0);
++	/* Give the first fetch two extra seconds before the usual idle check. */
++	if (read_poll_timeout(gpu_read, rptr, rptr == get_wptr(ring),
++			      100, 2000000, false, gpu, REG_A4XX_CP_RB_RPTR))
++		a430_snapshot(gpu, "CP_ME_INIT still pending", 0);
++	idle = a4xx_idle(gpu);
++	a430_snapshot(gpu, idle ? "CP_ME_INIT idle" : "CP_ME_INIT failed", 0);
++	return idle;
++}
++
++static void a430_sample_fence(struct msm_gpu *gpu, u32 seqno)
++{
++	struct msm_ringbuffer *ring = gpu->rb[0];
++	u32 fence;
++	int ret;
++
++	a430_snapshot(gpu, "submit", seqno);
++	/* Observe the GPU write without signalling or retiring the fence.
++	 * Bound time under gpu->lock. Normal IRQ and hangcheck still apply.
++	 */
++	ret = read_poll_timeout(READ_ONCE, fence, fence == seqno,
++				100, 10000, false, ring->memptrs->fence);
++	a430_snapshot(gpu, ret ? "fence pending" : "fence observed", seqno);
++}
+ 
+ static void a4xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ {
+@@ -67,6 +122,9 @@
+ 	OUT_RING(ring, submit->seqno);
+ 
+ 	adreno_flush(gpu, ring, REG_A4XX_CP_RB_WPTR);
++	/* Recovery replays submits with the ring spinlock and IRQs off. */
++	if (a430_tracing(gpu) && !irqs_disabled())
++		a430_sample_fence(gpu, submit->seqno);
+ }
+ 
+ /*
+@@ -157,6 +215,9 @@
+ {
+ 	struct msm_ringbuffer *ring = gpu->rb[0];
+ 
++	if (a430_tracing(gpu))
++		a430_snapshot(gpu, "CP_ME_INIT begin", 0);
++
+ 	OUT_PKT3(ring, CP_ME_INIT, 17);
+ 	OUT_RING(ring, 0x000003f7);
+ 	OUT_RING(ring, 0x00000000);
+@@ -177,6 +238,8 @@
+ 	OUT_RING(ring, 0x00000000);
+ 
+ 	adreno_flush(gpu, ring, REG_A4XX_CP_RB_WPTR);
++	if (a430_tracing(gpu))
++		return a430_wait_me(gpu);
+ 	return a4xx_idle(gpu);
+ }
+ 
+@@ -341,6 +404,9 @@
  	for (i = 1; i < len; i++)
  		gpu_write(gpu, REG_A4XX_CP_PFP_UCODE_DATA, ptr[i]);
-+
+ 
 +	if (adreno_gpu->chip_id == 0x04030001)
 +		dev_info(&gpu->pdev->dev, "Loaded firmware a420_pm4.fw and a420_pfp.fw\n");
- 
++
  	/* clear ME_HALT to start micro engine */
  	gpu_write(gpu, REG_A4XX_CP_ME_CNTL, 0);
-@@ -581,27 +585,24 @@
+ 
+@@ -405,6 +471,14 @@
+ 
+ 	status = gpu_read(gpu, REG_A4XX_RBBM_INT_0_STATUS);
+ 	DBG("%s: Int status %08x", gpu->name, status);
++	if (a430_tracing(gpu)) {
++		u32 errors = status & A4XX_INT0_MASK & ~(A4XX_INT0_CACHE_FLUSH_TS |
++			A4XX_INT0_CP_IB1_INT | A4XX_INT0_CP_IB2_INT | A4XX_INT0_CP_RB_INT);
++
++		dev_info_ratelimited(&gpu->pdev->dev,
++				     "A430 IRQ status=%08x errors=%08x fence=%u\n",
++				     status, errors, gpu->rb[0]->memptrs->fence);
++	}
+ 
+ 	if (status & A4XX_INT0_CP_REG_PROTECT_FAULT) {
+ 		uint32_t reg = gpu_read(gpu, REG_A4XX_CP_PROTECT_STATUS);
+@@ -581,27 +655,24 @@
  		unsigned int reg;
  		/* Set the default register values; set SW_COLLAPSE to 0 */
  		gpu_write(gpu, REG_A4XX_RBBM_POWER_CNTL_IP, 0x778000);
@@ -136,7 +242,7 @@ Keep the first fixed OPP active for this opt-in target.
  }
  
  static int a4xx_get_timestamp(struct msm_gpu *gpu, uint64_t *value)
-@@ -688,10 +689,16 @@
+@@ -688,10 +759,16 @@
  							     a4xx_registers;
  
  	/* if needed, allocate gmem: */
@@ -154,7 +260,7 @@ Keep the first fixed OPP active for this opt-in target.
  
  	adreno_gpu->uche_trap_base = 0xffff0000ffff0000ull;
  
-@@ -710,6 +717,11 @@
+@@ -710,6 +787,11 @@
  		}
  	}
  

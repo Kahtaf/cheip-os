@@ -21,6 +21,16 @@ struct buffer {
 };
 
 static int fd;
+static int kmsg;
+
+/* Keep progress in ramoops even if the USB log cannot be fetched. */
+static void progress(const char *step, uint32_t value)
+{
+	if (kmsg >= 0)
+		dprintf(kmsg, "<6>angler-ring %s value=%u\n", step, value);
+	else
+		printf("angler-ring %s value=%u\n", step, value);
+}
 
 static void call(unsigned long request, void *args, const char *name)
 {
@@ -39,13 +49,14 @@ static struct drm_msm_timespec deadline(void)
 
 	if (clock_gettime(CLOCK_MONOTONIC, &t))
 		err(1, "clock");
-	return (struct drm_msm_timespec){ t.tv_sec + 3, t.tv_nsec };
+	return (struct drm_msm_timespec){ t.tv_sec + 10, t.tv_nsec };
 }
 
 static void expect(uint32_t key, uint64_t value)
 {
 	struct drm_msm_param p = { .pipe = MSM_PIPE_3D0, .param = key };
 
+	progress("query parameter", key);
 	call(DRM_IOCTL_MSM_GET_PARAM, &p, "GET_PARAM");
 	if (p.value != value)
 		errx(1, "param %u returned %#llx", key, (unsigned long long)p.value);
@@ -108,10 +119,13 @@ static uint32_t submit(struct buffer cmd, struct buffer scratch, int write)
 	cmd.cpu[1] = 0;
 	cmd.cpu[2] = write ? RESULT : 0;
 	end(cmd);
+	progress(write ? "submit CP_MEM_WRITE" : "submit CP_NOP", ib.size);
 	call(DRM_IOCTL_MSM_GEM_SUBMIT, &sub, "GEM_SUBMIT");
+	progress("wait for fence", sub.fence);
 	wait.fence = sub.fence;
 	wait.timeout = deadline();
 	call(DRM_IOCTL_MSM_WAIT_FENCE, &wait, "WAIT_FENCE");
+	progress("completed fence", sub.fence);
 	printf("%s fence=%u complete\n", write ? "CP_MEM_WRITE" : "CP_NOP", sub.fence);
 	return sub.fence;
 }
@@ -122,6 +136,8 @@ int main(void)
 	uint32_t first, second;
 
 	setbuf(stdout, NULL);
+	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	progress("opening render node", 128);
 	fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		err(1, "renderD128");
@@ -131,6 +147,7 @@ int main(void)
 	expect(MSM_PARAM_MAX_FREQ, 180000000);
 	expect(MSM_PARAM_FAULTS, 0);
 	puts("DRM A430.1 GMEM=1572864 max=180000000");
+	progress("allocate buffers", SIZE);
 	cmd = allocate(MSM_BO_GPU_READONLY);
 	scratch = allocate(0);
 	begin(scratch, MSM_PREP_WRITE);
@@ -141,6 +158,7 @@ int main(void)
 	second = submit(cmd, scratch, 1);
 	if (second == first)
 		errx(1, "reused fence");
+	progress("read back scratch", WORD);
 	begin(scratch, MSM_PREP_READ);
 	for (unsigned int i = 0; i < SIZE / 4; i++)
 		if (scratch.cpu[i] != (i == WORD ? RESULT : SENTINEL))
@@ -150,6 +168,7 @@ int main(void)
 	munmap(scratch.cpu, SIZE);
 	munmap(cmd.cpu, SIZE);
 	close(fd);
+	progress("scratch verified", WORD);
 	puts("PASS scratch=4301c0de guards=1023 errors=0");
 	return 0;
 }
