@@ -1,0 +1,42 @@
+From: Cheip OS angler port
+Subject: [PATCH] i2c: qcom-cci: try dual-master v1.5 timings on MSM8994
+
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -583,7 +583,7 @@
+ 	if (IS_ERR(cci->base))
+ 		return PTR_ERR(cci->base);
+ 
+-	/* Clocks */
++	dev_info(dev, "CCI: probe, domain attached, getting clocks\n");
+ 
+ 	ret = devm_clk_bulk_get_all(dev, &cci->clocks);
+ 	if (ret < 0)
+@@ -609,8 +609,9 @@
+ 		goto disable_clocks;
+ 	}
+ 
++	dev_info(dev, "CCI: clocks on, reading HW version\n");
+ 	val = readl(cci->base + CCI_HW_VERSION);
+-	dev_dbg(dev, "CCI HW version = 0x%08x", val);
++	dev_info(dev, "CCI HW version = 0x%08x\n", val);
+ 
+ 	ret = cci_reset(cci);
+ 	if (ret < 0)
+@@ -620,6 +621,7 @@
+ 	if (ret < 0)
+ 		goto error;
+ 
++	dev_info(dev, "CCI: reset and init done\n");
+ 	pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_set_active(dev);
+@@ -788,6 +790,8 @@
+ static const struct of_device_id cci_dt_match[] = {
+ 	{ .compatible = "qcom,msm8226-cci", .data = &cci_v1_data},
+ 	{ .compatible = "qcom,msm8974-cci", .data = &cci_v1_5_data},
++	/* Angler stock fast-mode timing matches v1.5 at 19.2 MHz. */
++	{ .compatible = "qcom,msm8994-cci", .data = &cci_v1_5_data },
+ 	{ .compatible = "qcom,msm8996-cci", .data = &cci_v2_data},
+ 
+ 
