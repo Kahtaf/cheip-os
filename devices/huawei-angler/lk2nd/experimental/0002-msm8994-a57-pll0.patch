@@ -1,0 +1,398 @@
+Subject: [PATCH 2/2] lk2nd: allow one experimental A57 on angler VN2
+
+Require lk2nd.angler-smp lk2nd.angler-smp-big nr_cpus=5. Bring up
+APC1 and L2 on GPLL0, verify A57 PLL0 at 384 MHz, then release CPU4
+through the existing spin table. PLL1 failed to lock on the test unit.
+The four-core boot path requires no A57 access.
+
+For brief watchdog-protected experiments only. The 1 V cold request
+exceeds the normal 384 MHz CPR ceiling and remains set until reset.
+There is no voltage management, hotplug or suspend support here.
+
+Based on android-msm-angler-3.10-oreo-m5 at 9142a68b659e.
+Apply directly after 0001-msm8994-smp.patch on lk2nd 23.1.
+---
+diff --git a/lk2nd/smp/spin-table/angler.c b/lk2nd/smp/spin-table/angler.c
+--- a/lk2nd/smp/spin-table/angler.c
++++ b/lk2nd/smp/spin-table/angler.c
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Nexus 6P A53 cold boot. Based on android-msm-angler-3.10-oreo-m5
++ * Nexus 6P A53 and optional VN2 A57 cold boot. Based on android-msm-angler-3.10-oreo-m5
+  * 9142a68b659e, drivers/soc/qcom/{cpu_ops,cpu_pwr_ctl,scm-boot}.c and
++ * drivers/soc/qcom/spm_devices.c, drivers/clk/qcom/{clock-cpu-8994,clock-pll}.c,
+  * arch/arm/boot/dts/qcom/msm8994{,-v2-pm}.dtsi.
+  * Copyright (c) 2014-2015, The Linux Foundation. All rights reserved.
+  */
+@@ -12,7 +13,9 @@
+ #include <fastboot.h>
+ #include <kernel/thread.h>
+ #include <libfdt.h>
++#include <platform/iomap.h>
+ #include <platform/timer.h>
++#include <pm8x41.h>
+ #include <reg.h>
+ #include <scm.h>
+ #include <lk2nd/util/cmdline.h>
+@@ -34,8 +37,13 @@
+ #define CPU_PWR_CTL     0x04
+ #define CPU_PWR_GATE    0x14
+ 
+-/* The second reg tuple of acc1..3. Never index the big cluster. */
+-static const uint32_t acc[] = { 0, 0xf909b000, 0xf90ab000, 0xf90bb000 };
++/* Second reg tuple of acc1..4. Both L2 controllers use L2_WAKE. */
++static const uint32_t acc[] = {
++	0, 0xf909b000, 0xf90ab000, 0xf90bb000, 0xf90cb000
++};
++static const char *const paths[] = {
++	"/cpus/cpu@0", "/cpus/cpu@1", "/cpus/cpu@2", "/cpus/cpu@3", "/cpus/cpu@100"
++};
+ 
+ static int set_entry(unsigned cpu)
+ {
+@@ -43,7 +51,7 @@
+ 		.x0 = MAKE_SIP_SCM_CMD(SCM_SVC_BOOT, BOOT_ADDR_MC),
+ 		.x1 = MAKE_SCM_ARGS(6),
+ 		.x2 = TABLE_ADDR,
+-		.x3 = BIT(cpu), .x4 = BIT(0),
++		.x3 = BIT(cpu % 4), .x4 = BIT(cpu / 4),
+ 		.x5 = { BIT(0), ~0U, HLOS_AARCH64 | COLDBOOT_MC },
+ 	};
+ 	return scm_call2(&arg, NULL);
+@@ -71,26 +79,180 @@
+ 	dsb();
+ 	if (delay)
+ 		udelay(delay);
++}
++
++/* Stock v2 early init selects GPLL0 before touching either cluster PLL.
++ * Keep C0 as inherited. Use only C1 PLL0 for the actual run so Linux
++ * can drop its shared GPLL0 votes. 19.2 MHz * 80 / 4 = 384 MHz.
++ */
++#define BIG_MUX         0xf900f054
++#define BIG_PLL         0xf9016000
++#define BIG_L2          0xf900f000
++#define BIG_SAW         0xf9013000
++#define BIG_CTL         (BIG_L2 + 0x14)
++#define BIG_Q2S         (BIG_L2 + 0x210)
++#define BIG_VCTL        (BIG_SAW + 0x1c)
++#define S11_COLD        0xb8
++
++#define BIG_MAIN        4U /* v2 LF[2:1] = 2, HF[4:3] = 0 */
++#define BIG_AUX         6U /* v2 LF[2:1] = 3, HF[4:3] = 0 */
++#define BIG_MUX_MASK    0x1e
++#define PLL_ACTIVE      BIT(30)
++#define PLL_LOCK        (1U << 31)
++#define PLL_APC_PDN     BIT(24)
++
++static bool s11_is(unsigned offset, uint8_t expected)
++{
++	uint8_t val;
++
++	return !spmi_reg_read(1, 0x3200 + offset, &val, 0) && val == expected;
++}
++
++static bool aux_selected(void)
++{
++	return (readl(GPLL0_MODE) & BIT(30)) &&
++	       (readl(BIG_MUX) & BIG_MUX_MASK) == BIG_AUX;
++}
++
++static bool pll0_ready(void)
++{
++	return (readl(BIG_PLL) & ~PLL_ACTIVE) == (PLL_LOCK | 0xf);
++}
++
++static bool big_clock(void)
++{
++	uint32_t mux;
++
++	/* PLL0 is deselected. Refuse an unexpected running configuration. */
++	if (readl(BIG_PLL) & ~(PLL_APC_PDN | PLL_ACTIVE))
++		return false;
++	power_write(BIG_PLL, 0, 5);
++	if (readl(BIG_PLL) & ~PLL_ACTIVE)
++		return false;
++
++	/* clock-cpu-8994.c init_v2_data and clock-pll.c variable_rate_pll.
++	 * MAIN /4, L=80, integer mode. Leave C1 PLL1 alone on this board.
++	 */
++	power_write(BIG_PLL + 0x10, 0x309, 5);
++	power_write(BIG_PLL + 4, 80, 0);
++	power_write(BIG_PLL + 8, 0, 0);
++	power_write(BIG_PLL + 0x14, 0x004d6968, 0);
++	power_write(BIG_PLL + 0x20, 0x80000000, 0);
++	power_write(BIG_PLL + 0x24, 1, 0);
++	if (readl(BIG_PLL + 0x10) != 0x309 || readl(BIG_PLL + 4) != 80 ||
++	    readl(BIG_PLL + 8) || readl(BIG_PLL + 0x14) != 0x004d6968)
++		return false;
++
++	/* Stock enable sequence. Allow transient lock to pass before
++	 * sampling twice, at least one microsecond apart.
++	 */
++	power_write(BIG_PLL, 8, 0);
++	power_write(BIG_PLL + 0x20, 0x800000c0, 0);
++	power_write(BIG_PLL, 10, 10);
++	power_write(BIG_PLL, 14, 200);
++	for (unsigned i = 0; i < 200; i++) {
++		uint32_t mode = readl(BIG_PLL) & ~PLL_ACTIVE;
++
++		udelay(1);
++		if (mode != (PLL_LOCK | 0xe) ||
++		    (readl(BIG_PLL) & ~PLL_ACTIVE) != mode)
++			continue;
++
++		power_write(BIG_PLL, 15, 5);
++		if (!pll0_ready())
++			return false;
++
++		/* L2 is live. Change only the low-frequency source. */
++		mux = readl(BIG_MUX);
++		if ((mux & BIG_MUX_MASK) != BIG_AUX)
++			return false;
++		power_write(BIG_MUX, (mux & ~6U) | BIG_MAIN, 5);
++		return (readl(BIG_MUX) & BIG_MUX_MASK) == BIG_MAIN &&
++		       pll0_ready();
++	}
++	return false;
++}
++
++static bool big_start(void)
++{
++	/* Only cold start on PM8994 S11 FTS2.5 range 0. Refuse an
++	 * already enabled supply, pin control, active AVS or busy SAW.
++	 */
++	if (!s11_is(4, 0x1c) || !s11_is(5, 9) || !s11_is(0x40, 0) ||
++	    !s11_is(0x46, 0) || (readl(BIG_CTL) & L2_ON) == L2_ON ||
++	    (readl(BIG_SAW + 0x20) & 1) || (readl(BIG_SAW + 0x14) & 0x30000))
++		return false;
++
++	if (!(readl(GPLL0_MODE) & BIT(30)))
++		return false;
++	power_write(BIG_MUX, BIG_AUX, 5);
++	if (!aux_selected())
++		return false;
++
++	/* spm_devices.c: msm_spm_turn_on_cpu_rail. Cold-start voltage only.
++	 * Leave the PMIC transactions to SAW.
++	 */
++	power_write(BIG_Q2S, 2, 0);
++	power_write(BIG_VCTL, S11_COLD, 2000);
++	if (!s11_is(0x41, S11_COLD))
++		return false;
++	power_write(BIG_VCTL, 0x30080, 2000);
++	if (!s11_is(0x46, 0x80) || !s11_is(0x41, S11_COLD))
++		return false;
++
++	/* Boot the L2/SCU on GPLL0 as in stock v2.
++	 * Recheck the source after the two SAW transactions. Keep all
++	 * A57 cores clamped until PLL0 locks and the new mux reads back.
++	 */
++	if ((readl(BIG_CTL) & L2_ON) == L2_ON || !aux_selected())
++		return false;
++
++	/* cpu_pwr_ctl.c: power_on_l2_msm8994, including L1 invalidation. */
++	enter_critical_section();
++	power_write(BIG_L2 + 0x284, 0, 0);
++	power_write(BIG_L2 + 0xc, 0x400000, 0);
++	power_write(BIG_CTL, 0x29716, 8);
++	power_write(BIG_CTL, 0x23716, 0);
++	power_write(BIG_CTL, 0x2371e, 8);
++	power_write(BIG_CTL, 0x2371c, 4);
++	power_write(BIG_CTL, 0x2361c, 2);
++	power_write(BIG_CTL, 0x22218, 4);
++	power_write(BIG_CTL, 0x10022218, 0);
++	power_write(BIG_L2 + 0xc, 0, 0);
++	exit_critical_section();
++	if ((readl(BIG_CTL) & L2_ON) != L2_ON || !aux_selected())
++		return false;
++
++	return big_clock();
+ }
+ 
+ static bool unclamp(unsigned cpu)
+ {
+ 	uint32_t base = acc[cpu];
++	uint32_t ctl = cpu == 4 ? BIG_CTL : L2_PWR_CTL;
++	uint32_t sts = cpu == 4 ? BIG_SAW + 0xc : L2_SPM_STS;
+ 
+-	/* CPU0 is running on this L2. Never try to bring up a cluster. */
+-	if ((readl(L2_PWR_CTL) & L2_ON) != L2_ON)
++	if (cpu == 4 && !big_start())
+ 		return false;
+-	if (readl(L2_SPM_STS) & 0xffff0000) {
++	if ((readl(ctl) & L2_ON) != L2_ON)
++		return false;
++	if (readl(sts) & 0xffff0000) {
+ 		if (l2_wake(true))
+ 			return false;
+-		for (unsigned i = 0; i < 10 && (readl(L2_SPM_STS) & 0xffff0000); i++)
++		for (unsigned i = 0; i < 10 && (readl(sts) & 0xffff0000); i++)
+ 			udelay(100);
+-		if (readl(L2_SPM_STS) & 0xffff0000) {
++		if (readl(sts) & 0xffff0000) {
+ 			l2_wake(false);
+ 			return false;
+ 		}
+ 	}
+ 
++	/* SPM wake may have taken time. Recheck before the first ACC write. */
++	if (cpu == 4 && (!pll0_ready() || (readl(BIG_MUX) & BIG_MUX_MASK) != BIG_MAIN)) {
++		l2_wake(false);
++		return false;
++	}
++
+ 	dprintf(INFO, "Angler SMP: Booting CPU%u @ %#x\n", cpu, base);
+ 	enter_critical_section();
+ 	power_write(base + CPU_PWR_GATE, 1, 1);
+@@ -112,7 +274,6 @@
+ 	struct smp_spin_table *smp = (void *)TABLE_ADDR;
+ 	int parent, node, ret, len;
+ 	const fdt32_t *reg;
+-	char path[] = "/cpus/cpu@0";
+ 
+ 	parent = fdt_path_offset(dtb, "/reserved-memory");
+ 	if (parent < 0)
+@@ -128,13 +289,15 @@
+ 	if (ret)
+ 		return ret;
+ 	for (unsigned cpu = 0; cpu < count; cpu++) {
+-		path[sizeof(path) - 2] = '0' + cpu;
+-		node = fdt_path_offset(dtb, path);
+-		if (node < 0 || fdt_node_check_compatible(dtb, node, "arm,cortex-a53") ||
++		const char *compat = cpu == 4 ? "arm,cortex-a57" : "arm,cortex-a53";
++		unsigned mpidr = cpu == 4 ? 0x100 : cpu;
++
++		node = fdt_path_offset(dtb, paths[cpu]);
++		if (node < 0 || fdt_node_check_compatible(dtb, node, compat) ||
+ 		    !lkfdt_node_is_available(dtb, node))
+ 			return -FDT_ERR_BADVALUE;
+ 		reg = fdt_getprop(dtb, node, "reg", &len);
+-		if (!reg || len != 8 || reg[0] || fdt32_to_cpu(reg[1]) != cpu)
++		if (!reg || len != 8 || reg[0] || fdt32_to_cpu(reg[1]) != mpidr)
+ 			return -FDT_ERR_BADVALUE;
+ 	}
+ 
+@@ -147,8 +310,7 @@
+ 	dsb();
+ 
+ 	for (unsigned cpu = 0; cpu < count; cpu++) {
+-		path[sizeof(path) - 2] = '0' + cpu;
+-		node = fdt_path_offset(dtb, path);
++		node = fdt_path_offset(dtb, paths[cpu]);
+ 		ret = fdt_setprop_u64(dtb, node, "cpu-release-addr", (uintptr_t)&smp->release_addr);
+ 		if (ret)
+ 			return ret;
+@@ -160,6 +322,59 @@
+ 	return 0;
+ }
+ 
++static bool vn2(const void *dtb)
++{
++	char rev[16];
++	int len;
++	const fdt32_t *id = fdt_getprop(dtb, 0, "qcom,board-id", &len);
++
++	/* LK reuses the old DTB address for Linux. Its saved command
++	 * line is independent and identifies the actual hardware. */
++	return id && len == 8 && fdt32_to_cpu(id[0]) == 8023 && !id[1] &&
++	       lk2nd_dev.cmdline && lk2nd_cmdline_scan_arg(lk2nd_dev.cmdline,
++			"androidboot.hardware.revision", rev, sizeof(rev)) &&
++	       !strcmp(rev, "ANGLER-VN2");
++}
++
++/* Require bare opt-ins and one unambiguous CPU count. Do not accept
++ * maxcpus as a limit on physical power-up, or flags after "--".
++ */
++static bool big_request(const char *cmdline)
++{
++	unsigned smp = 0, big = 0, count = 0;
++
++	while (*cmdline) {
++		const char *p = cmdline;
++		while (*cmdline && *cmdline != ' ') {
++			/* Require plain space-separated tokens for this experiment. */
++			if (*cmdline == '"' || *cmdline < ' ')
++				return false;
++			cmdline++;
++		}
++		size_t len = cmdline - p;
++		if ((len == 2 && !strncmp(p, "--", 2)) ||
++		    (len >= 7 && !strncmp(p, "maxcpus", 7)) ||
++		    (len >= 5 && !strncmp(p, "nosmp", 5)))
++			return false;
++		if (len >= 7 && (!strncmp(p, "nr_cpus", 7) || !strncmp(p, "nr-cpus", 7))) {
++			if (len != 9 || p[7] != '=' || p[8] != '5')
++				return false;
++			count++;
++		}
++		if (len >= 16 && !strncmp(p, "lk2nd.angler-smp", 16)) {
++			if (len == 16)
++				smp++;
++			else if (len == 20 && !strncmp(p + 16, "-big", 4))
++				big++;
++			else
++				return false;
++		}
++		if (*cmdline)
++			cmdline++;
++	}
++	return smp == 1 && big == 1 && count == 1;
++}
++
+ static int angler_smp(void *dtb, const char *cmdline, enum boot_type type)
+ {
+ 	uint32_t boot_cpu;
+@@ -167,7 +382,7 @@
+ 	int ret;
+ 	unsigned count, mask = 0;
+ 
+-	/* Never issue PSCI_VERSION on angler. Patch 0002 removes /psci. */
++	/* Never issue PSCI_VERSION on angler. Require a tree without /psci. */
+ 	if (!(type & BOOT_ARM64) || (type & (BOOT_DOWNSTREAM | BOOT_LK2ND)) ||
+ 	    !lk2nd_dev.compatible || strcmp(lk2nd_dev.compatible, "huawei,angler") ||
+ 	    fdt_node_check_compatible(dtb, 0, "huawei,angler") ||
+@@ -178,12 +393,18 @@
+ 	__asm__ volatile ("mrc p15, 0, %0, c0, c0, 5" : "=r" (boot_cpu));
+ 	if (BITS(boot_cpu, 23, 0) ||
+ 	    !lk2nd_cmdline_scan_arg(cmdline, "nr_cpus", limit, sizeof(limit)) ||
+-	    limit[0] < '2' || limit[0] > '4' || limit[1] ||
++	    limit[0] < '2' || limit[0] > '5' || limit[1] ||
+ 	    !is_scm_armv8_support() || is_scm_call_available(SCM_SVC_BOOT, BOOT_ADDR_MC) <= 0) {
+-		dprintf(CRITICAL, "Angler SMP: require CPU0, nr_cpus=2..4 and SCM BOOT_ADDR_MC\n");
++		dprintf(CRITICAL, "Angler SMP: require CPU0, nr_cpus=2..5 and SCM BOOT_ADDR_MC\n");
+ 		return 0;
+ 	}
+ 	count = limit[0] - '0';
++	if (count == 5 && (!big_request(cmdline) || !vn2(dtb) ||
++			  fdt_node_check_compatible(dtb, 0, "qcom,msm8994"))) {
++		dprintf(CRITICAL, "Angler SMP: A57 requires VN2 and explicit big opt-in\n");
++		return 0;
++	}
++
+ 	ret = prepare_table(dtb, count);
+ 	if (ret) {
+ 		dprintf(CRITICAL, "Angler SMP: table setup failed (%d)\n", ret);
+@@ -198,6 +419,13 @@
+ 		mask |= BIT(cpu);
+ 		udelay(100);
+ 	}
++	if (count == 5 && !(mask & BIT(4))) {
++		/* Do not ask Linux to wait for an unreleased CPU4. */
++		int node = fdt_path_offset(dtb, paths[4]);
++
++		fdt_nop_property(dtb, node, "enable-method");
++		fdt_nop_property(dtb, node, "cpu-release-addr");
++	}
+ 	/* Fastboot has gone away by now. Preserve ACC progress for Linux. */
+ 	fdt_setprop_inplace_u32(dtb, fdt_path_offset(dtb, "/reserved-memory/spin-table@31000000"),
+ 				"lk2nd,acc-mask", mask);
+@@ -208,6 +436,6 @@
+ static void angler_smp_info(void)
+ {
+ 	if (lk2nd_dev.compatible && !strcmp(lk2nd_dev.compatible, "huawei,angler"))
+-		dprintf(INFO, "Angler SMP: A53 only, opt in with lk2nd.angler-smp nr_cpus=2..4\n");
++		dprintf(INFO, "Angler SMP: lk2nd.angler-smp nr_cpus=2..4; VN2 add lk2nd.angler-smp-big for nr_cpus=5\n");
+ }
+ FASTBOOT_INIT(angler_smp_info);

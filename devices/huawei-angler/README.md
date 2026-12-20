@@ -71,4 +71,6 @@ The way back: flash a factory image from Google (`flash-all`).
 1. Boot without a computer: lk2nd in `boot`, the Cheip OS boot image after it.
 2. Panel driver and GPU, then brightness.
 3. Wi-Fi: join a network, suspend; then audio, modem.
-4. The A57 cluster (its PLL does not lock yet), cpufreq instead of a fixed clock.
+4. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
+   (`lk2nd/A57.md`); rail management and the other three are missing. Then
+   cpufreq instead of a fixed clock.
