@@ -1,0 +1,314 @@
+From: Cheip OS angler port
+Subject: [PATCH] lk2nd: boot angler A53 secondaries via SCM and a spin table
+
+For lk2nd 23.1 (e9c8b21735c1). Opt in with lk2nd.angler-smp and
+nr_cpus=2, 3 or 4 on an arm64 angler tree without /psci. Do not probe
+PSCI on this firmware. Restrict SCM cold boot and ACC to cluster 0.
+Reserve the spin table at handoff, retaining the kernel's single-core
+fallback. Include per-board DTBs for the other angler revisions.
+
+Derived from android-msm-angler-3.10-oreo-m5 at 9142a68b659e.
+This is a bring-up patch. No hotplug, LDO retention or cluster startup.
+---
+diff --git a/lk2nd/device/dts/msm8994/rules.mk b/lk2nd/device/dts/msm8994/rules.mk
+index 4681e33..378fd2e 100644
+--- a/lk2nd/device/dts/msm8994/rules.mk
++++ b/lk2nd/device/dts/msm8994/rules.mk
+@@ -5,3 +5,11 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
+ ADTBS += \
+ 	$(LOCAL_DIR)/msm8992-lg-h815.dtb \
+ 	$(LOCAL_DIR)/msm8994-huawei-angler.dtb \
++
++# Angler stock LK matches individual DTBs. Keep the original VN1 as well.
++ANGLER_DTB := $(BUILDDIR)/$(LOCAL_DIR)/msm8994-huawei-angler
++ADTBS += $(foreach id,8001 8019 8020 8021 8022 8023 8024 8025,$(LOCAL_DIR)/msm8994-huawei-angler-$(id).dtb)
++
++$(ANGLER_DTB)-%.dtb: $(ANGLER_DTB).dtb
++	$(NOECHO)cp $< $@
++	$(NOECHO)fdtput -t u $@ / qcom,board-id $* 0
+diff --git a/lk2nd/smp/spin-table/angler.c b/lk2nd/smp/spin-table/angler.c
+new file mode 100644
+index 0000000..dea5363
+--- /dev/null
++++ b/lk2nd/smp/spin-table/angler.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Nexus 6P A53 cold boot. Based on android-msm-angler-3.10-oreo-m5
++ * 9142a68b659e, drivers/soc/qcom/{cpu_ops,cpu_pwr_ctl,scm-boot}.c and
++ * arch/arm/boot/dts/qcom/msm8994{,-v2-pm}.dtsi.
++ * Copyright (c) 2014-2015, The Linux Foundation. All rights reserved.
++ */
++#include <arch/defines.h>
++#include <arch/ops.h>
++#include <boot.h>
++#include <debug.h>
++#include <fastboot.h>
++#include <kernel/thread.h>
++#include <libfdt.h>
++#include <platform/timer.h>
++#include <reg.h>
++#include <scm.h>
++#include <lk2nd/util/cmdline.h>
++#include <lk2nd/util/lkfdt.h>
++#include <lk2nd/util/mmu.h>
++
++#include "../../device/device.h"
++#include "spin-table.h"
++
++/* Beyond the end of the download buffer (0x30100000), in angler DRAM. */
++#define TABLE_ADDR      0x31000000
++#define BOOT_ADDR_MC    0x11
++#define HLOS_AARCH64    BIT(0)
++#define COLDBOOT_MC     BIT(1)
++#define L2_PWR_CTL      0xf900d014
++#define L2_ON           (BIT(9) | BIT(28))
++#define L2_SPM_STS      0xf901200c
++#define L2_WAKE         0xf911210c
++#define CPU_PWR_CTL     0x04
++#define CPU_PWR_GATE    0x14
++
++/* The second reg tuple of acc1..3. Never index the big cluster. */
++static const uint32_t acc[] = { 0, 0xf909b000, 0xf90ab000, 0xf90bb000 };
++
++static int set_entry(unsigned cpu)
++{
++	scmcall_arg arg = {
++		.x0 = MAKE_SIP_SCM_CMD(SCM_SVC_BOOT, BOOT_ADDR_MC),
++		.x1 = MAKE_SCM_ARGS(6),
++		.x2 = TABLE_ADDR,
++		.x3 = BIT(cpu), .x4 = BIT(0),
++		.x5 = { BIT(0), ~0U, HLOS_AARCH64 | COLDBOOT_MC },
++	};
++	return scm_call2(&arg, NULL);
++}
++
++static int l2_wake(bool enable)
++{
++	scmcall_arg arg = {
++		.x0 = MAKE_SIP_SCM_CMD(SCM_SVC_IO, SCM_IO_READ),
++		.x1 = MAKE_SCM_ARGS(1),
++		.x2 = L2_WAKE,
++		.atomic = true,
++	};
++	scmcall_ret val = {0};
++	int ret = scm_call2(&arg, &val);
++
++	if (ret)
++		return ret;
++	return scm_io_write(L2_WAKE, enable ? val.x1 | BIT(0) : val.x1 & ~BIT(0));
++}
++
++static void power_write(uint32_t addr, uint32_t val, unsigned delay)
++{
++	writel(val, addr);
++	dsb();
++	if (delay)
++		udelay(delay);
++}
++
++static bool unclamp(unsigned cpu)
++{
++	uint32_t base = acc[cpu];
++
++	/* CPU0 is running on this L2. Never try to bring up a cluster. */
++	if ((readl(L2_PWR_CTL) & L2_ON) != L2_ON)
++		return false;
++	if (readl(L2_SPM_STS) & 0xffff0000) {
++		if (l2_wake(true))
++			return false;
++		for (unsigned i = 0; i < 10 && (readl(L2_SPM_STS) & 0xffff0000); i++)
++			udelay(100);
++		if (readl(L2_SPM_STS) & 0xffff0000) {
++			l2_wake(false);
++			return false;
++		}
++	}
++
++	dprintf(INFO, "Angler SMP: Booting CPU%u @ %#x\n", cpu, base);
++	enter_critical_section();
++	power_write(base + CPU_PWR_GATE, 1, 1);
++	power_write(base + CPU_PWR_GATE, 3, 1);
++	power_write(base + CPU_PWR_CTL, 0x79, 2);
++	power_write(base + CPU_PWR_CTL, 0x7d, 2);
++	power_write(base + CPU_PWR_CTL, 0x3d, 0);
++	power_write(base + CPU_PWR_CTL, 0x3c, 1);
++	power_write(base + CPU_PWR_CTL, 0x0c, 0);
++	power_write(base + CPU_PWR_CTL, 0x8c, 0);
++	exit_critical_section();
++
++	/* Leave retention voltages alone. There is no power collapse here. */
++	return !l2_wake(false);
++}
++
++static int prepare_table(void *dtb, unsigned count)
++{
++	struct smp_spin_table *smp = (void *)TABLE_ADDR;
++	int parent, node, ret, len;
++	const fdt32_t *reg;
++	char path[] = "/cpus/cpu@0";
++
++	parent = fdt_path_offset(dtb, "/reserved-memory");
++	if (parent < 0)
++		return parent;
++	node = fdt_add_subnode(dtb, parent, "spin-table@31000000");
++	if (node < 0)
++		return node;
++	ret = fdt_appendprop_addrrange(dtb, parent, node, "reg", TABLE_ADDR, 4096);
++	if (ret)
++		return ret;
++
++	ret = fdt_setprop_u32(dtb, node, "lk2nd,acc-mask", 0);
++	if (ret)
++		return ret;
++	for (unsigned cpu = 0; cpu < count; cpu++) {
++		path[sizeof(path) - 2] = '0' + cpu;
++		node = fdt_path_offset(dtb, path);
++		if (node < 0 || fdt_node_check_compatible(dtb, node, "arm,cortex-a53") ||
++		    !lkfdt_node_is_available(dtb, node))
++			return -FDT_ERR_BADVALUE;
++		reg = fdt_getprop(dtb, node, "reg", &len);
++		if (!reg || len != 8 || reg[0] || fdt32_to_cpu(reg[1]) != cpu)
++			return -FDT_ERR_BADVALUE;
++	}
++
++	if (!lk2nd_mmu_map_ram_wt("Angler spin table", TABLE_ADDR, sizeof(*smp)))
++		return -FDT_ERR_INTERNAL;
++	memset(smp, 0, sizeof(*smp));
++	memcpy(smp->code, spin_code_a64, sizeof(spin_code_a64));
++	smp->magic = SMP_SPIN_TABLE_MAGIC;
++	arch_clean_invalidate_cache_range(TABLE_ADDR, sizeof(*smp));
++	dsb();
++
++	for (unsigned cpu = 0; cpu < count; cpu++) {
++		path[sizeof(path) - 2] = '0' + cpu;
++		node = fdt_path_offset(dtb, path);
++		ret = fdt_setprop_u64(dtb, node, "cpu-release-addr", (uintptr_t)&smp->release_addr);
++		if (ret)
++			return ret;
++		ret = fdt_setprop_string(dtb, node, "enable-method", "spin-table");
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int angler_smp(void *dtb, const char *cmdline, enum boot_type type)
++{
++	uint32_t boot_cpu;
++	char limit[4], opt[2];
++	int ret;
++	unsigned count, mask = 0;
++
++	/* Never issue PSCI_VERSION on angler. Patch 0002 removes /psci. */
++	if (!(type & BOOT_ARM64) || (type & (BOOT_DOWNSTREAM | BOOT_LK2ND)) ||
++	    !lk2nd_dev.compatible || strcmp(lk2nd_dev.compatible, "huawei,angler") ||
++	    fdt_node_check_compatible(dtb, 0, "huawei,angler") ||
++	    fdt_path_offset(dtb, "/psci") != -FDT_ERR_NOTFOUND ||
++	    !lk2nd_cmdline_scan_arg(cmdline, "lk2nd.angler-smp", opt, sizeof(opt)) || opt[0])
++		return 0;
++
++	__asm__ volatile ("mrc p15, 0, %0, c0, c0, 5" : "=r" (boot_cpu));
++	if (BITS(boot_cpu, 23, 0) ||
++	    !lk2nd_cmdline_scan_arg(cmdline, "nr_cpus", limit, sizeof(limit)) ||
++	    limit[0] < '2' || limit[0] > '4' || limit[1] ||
++	    !is_scm_armv8_support() || is_scm_call_available(SCM_SVC_BOOT, BOOT_ADDR_MC) <= 0) {
++		dprintf(CRITICAL, "Angler SMP: require CPU0, nr_cpus=2..4 and SCM BOOT_ADDR_MC\n");
++		return 0;
++	}
++	count = limit[0] - '0';
++	ret = prepare_table(dtb, count);
++	if (ret) {
++		dprintf(CRITICAL, "Angler SMP: table setup failed (%d)\n", ret);
++		return 0;
++	}
++	for (unsigned cpu = 1; cpu < count; cpu++) {
++		ret = set_entry(cpu);
++		if (ret || !unclamp(cpu)) {
++			dprintf(CRITICAL, "Angler SMP: CPU%u failed (set_entry=%d)\n", cpu, ret);
++			break;
++		}
++		mask |= BIT(cpu);
++		udelay(100);
++	}
++	/* Fastboot has gone away by now. Preserve ACC progress for Linux. */
++	fdt_setprop_inplace_u32(dtb, fdt_path_offset(dtb, "/reserved-memory/spin-table@31000000"),
++				"lk2nd,acc-mask", mask);
++	return 0;
++}
++DEV_TREE_UPDATE(angler_smp);
++
++static void angler_smp_info(void)
++{
++	if (lk2nd_dev.compatible && !strcmp(lk2nd_dev.compatible, "huawei,angler"))
++		dprintf(INFO, "Angler SMP: A53 only, opt in with lk2nd.angler-smp nr_cpus=2..4\n");
++}
++FASTBOOT_INIT(angler_smp_info);
+diff --git a/lk2nd/smp/spin-table/rules.mk b/lk2nd/smp/spin-table/rules.mk
+index 40f24f0..765a5c3 100644
+--- a/lk2nd/smp/spin-table/rules.mk
++++ b/lk2nd/smp/spin-table/rules.mk
+@@ -3,6 +3,8 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
+ 
+ ifneq ($(CPU_BOOT_OBJ),)
+ OBJS += $(LOCAL_DIR)/spin-table.o
++else ifeq ($(PLATFORM):$(BUILD_GPL),msm8994:1)
++OBJS += $(LOCAL_DIR)/angler.o
+ else ifneq ($(LK2ND_SMP_OPTIONAL),)
+ $(warning NOTE: $(PLATFORM) not supported, disabling SMP spin table)
+ else
+diff --git a/lk2nd/smp/spin-table/spin-table.c b/lk2nd/smp/spin-table/spin-table.c
+index 0a6ec3b..b351e18 100644
+--- a/lk2nd/smp/spin-table/spin-table.c
++++ b/lk2nd/smp/spin-table/spin-table.c
+@@ -12,20 +12,8 @@
+ 
+ #include "../cpu-boot.h"
+ 
+-#define SMP_SPIN_TABLE_MAGIC	BE64(0x7370696e2d746162)  /* "spin-tab" */
++#include "spin-table.h"
+ 
+-struct smp_spin_table {
+-	uint8_t code[128] __ALIGNED(128);
+-	uint64_t magic;
+-	uint64_t release_addr;
+-};
+-
+-static uint8_t spin_code_a64[] = {
+-	0x5f, 0x20, 0x03, 0xd5,	/* wfe */
+-	0x3e, 0x04, 0x00, 0x58,	/* ldr	lr, 0x88 */
+-	0xde, 0xff, 0xff, 0xb4,	/* cbz	lr, 0 */
+-	0xc0, 0x03, 0x1f, 0xd6,	/* br	lr */
+-};
+ static uint8_t spin_code_a32[] = {
+ 	0x02, 0xf0, 0x20, 0xe3,	/* wfe */
+ 	0x7c, 0xe0, 0x9f, 0xe5,	/* ldr	lr, [pc, #124]; 0x88 */
+diff --git a/lk2nd/smp/spin-table/spin-table.h b/lk2nd/smp/spin-table/spin-table.h
+new file mode 100644
+index 0000000..0d06a6c
+--- /dev/null
++++ b/lk2nd/smp/spin-table/spin-table.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/* Copyright (c) 2021-2022, Stephan Gerhold <stephan@gerhold.net> */
++
++#ifndef LK2ND_SPIN_TABLE_H
++#define LK2ND_SPIN_TABLE_H
++
++#define SMP_SPIN_TABLE_MAGIC	BE64(0x7370696e2d746162)  /* "spin-tab" */
++
++struct smp_spin_table {
++	uint8_t code[128] __ALIGNED(128);
++	uint64_t magic;
++	uint64_t release_addr;
++};
++
++static const uint8_t spin_code_a64[] = {
++	0x5f, 0x20, 0x03, 0xd5,	/* wfe */
++	0x3e, 0x04, 0x00, 0x58,	/* ldr	lr, 0x88 */
++	0xde, 0xff, 0xff, 0xb4,	/* cbz	lr, 0 */
++	0xc0, 0x03, 0x1f, 0xd6,	/* br	lr */
++};
++
++#endif
