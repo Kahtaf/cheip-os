@@ -1,0 +1,282 @@
+From: Cheip OS angler port
+Subject: [PATCH] soc: qcom: sequence Oxili and GPU SMMU power on Angler VN2
+
+Provide the fixed 180 MHz operating point to both masters. Keep the
+domain on through reset until idle collapse and context restoration
+are verified. This is opt-in and specific to the standalone RPM client
+configuration. Check S2 after the nominal vote before enabling clocks.
+
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -61,6 +61,13 @@
+ config QCOM_MDT_LOADER
+ 	tristate
+ 	select QCOM_SCM
++
++config QCOM_MSM8994_GPU_POWER
++	tristate "MSM8994 GPU fixed operating point on Angler VN2"
++	depends on ARCH_QCOM && QCOM_SMD_RPM && PM_GENERIC_DOMAINS && SPMI
++	help
++	  Supply Oxili and the GPU SMMU together. For initial bring-up only,
++	  this keeps GPU power and bandwidth votes until reboot.
+ 
+ config QCOM_OCMEM
+ 	tristate "Qualcomm On Chip Memory (OCMEM) driver"
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -39,3 +39,4 @@
+ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
++obj-$(CONFIG_QCOM_MSM8994_GPU_POWER) += msm8994-gpu-power.o
+--- /dev/null
++++ b/drivers/soc/qcom/msm8994-gpu-power.c
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* MSM8994 Oxili, first fixed operating point. No runtime collapse yet. */
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/soc/qcom/smd-rpm.h>
++#include <linux/spmi.h>
++
++#define GPU_RATE 180000000UL
++#define RBBM_POWER_CNTL_IP (4 * 0x98)
++#define RBBM_POWER_STATUS (4 * 0x1b0)
++
++struct oxili {
++	struct generic_pm_domain pd;
++	struct qcom_smd_rpm *rpm;
++	struct clk_bulk_data clocks[3];
++};
++
++static void drop_domain(void *data)
++{
++	struct device *pd = data;
++
++	pm_runtime_put_sync(pd);
++	dev_pm_domain_detach(pd, true);
++}
++
++static int vote(struct device *dev, const char *name, int level, struct device **out)
++{
++	struct device *pd = dev_pm_domain_attach_by_name(dev, name);
++	int ret;
++
++	if (IS_ERR_OR_NULL(pd))
++		return pd ? PTR_ERR(pd) : -ENODEV;
++	ret = level ? dev_pm_domain_set_performance_state(pd, level) : 0;
++	if (!ret)
++		ret = pm_runtime_resume_and_get(pd);
++	if (ret < 0) {
++		dev_pm_domain_detach(pd, true);
++		return ret;
++	}
++	if (out)
++		*out = pd;
++	return devm_add_action_or_reset(dev, drop_domain, pd);
++}
++
++/* KGSL level 5. 25% of 2288 MiB/s peak to EBI slave 0. The shared
++ * BIMC and OCMEMGX clocks already have active and sleep handoff votes.
++ * There is no other AP bandwidth voter in this kernel configuration.
++ */
++static int ebi(struct oxili *o, unsigned int ctx, u64 bw)
++{
++	struct {
++		__le32 key, len;
++		__le64 value;
++	} req = { cpu_to_le32(0x7762), cpu_to_le32(8), cpu_to_le64(bw) };
++
++	return qcom_rpm_smd_write(o->rpm, ctx, QCOM_SMD_RPM_BUS_SLAVE, 0,
++				  &req, sizeof(req));
++}
++
++static void drop_ebi(void *data)
++{
++	ebi(data, QCOM_SMD_RPM_SLEEP_STATE, 0);
++	ebi(data, QCOM_SMD_RPM_ACTIVE_STATE, 0);
++}
++
++static void stop_source(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
++static void stop_clocks(void *data)
++{
++	struct oxili *o = data;
++
++	clk_bulk_disable_unprepare(ARRAY_SIZE(o->clocks), o->clocks);
++}
++
++static int check_s2(struct device *dev)
++{
++	struct device_node *np = of_parse_phandle(dev->of_node, "qcom,s2-pmic", 0);
++	struct spmi_device *pmic;
++	struct regmap *map;
++	unsigned int val, status;
++	int ret = -EPROBE_DEFER;
++
++	if (!np)
++		return -ENODEV;
++	pmic = spmi_find_device_by_of_node(np);
++	of_node_put(np);
++	if (!pmic)
++		return ret;
++	device_lock(&pmic->dev);
++	map = dev_get_regmap(&pmic->dev, NULL);
++	if (map && pmic->usid == 3) {
++		ret = regmap_read(map, 0x1708, &status);
++		if (!ret)
++			ret = regmap_read(map, 0x1741, &val);
++		if (!ret && (status != 0x81 || val != 0xa1)) {
++			dev_err(dev, "unexpected S2 status %02x selector %02x\n", status, val);
++			ret = -ERANGE;
++		}
++	}
++	device_unlock(&pmic->dev);
++	put_device(&pmic->dev);
++	return ret;
++}
++
++static int oxili_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev, *gfx;
++	struct platform_device *rpm;
++	struct device_node *np;
++	struct clk *src;
++	struct oxili *o;
++	void __iomem *rbbm;
++	u32 id[2], val;
++	int ret;
++
++	if (!of_machine_is_compatible("huawei,angler") ||
++	    of_property_read_u32_array(of_root, "qcom,board-id", id, 2) ||
++	    id[0] != 8023 || id[1] || IS_ENABLED(CONFIG_INTERCONNECT_QCOM_SMD_RPM))
++		return -ENODEV;
++	o = devm_kzalloc(dev, sizeof(*o), GFP_KERNEL);
++	if (!o)
++		return -ENOMEM;
++	np = of_parse_phandle(dev->of_node, "power-domains", 0);
++	if (!np)
++		return -EINVAL;
++	rpm = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!rpm)
++		return -EPROBE_DEFER;
++	if (rpm->dev.parent && rpm->dev.state_synced &&
++	    of_device_is_compatible(rpm->dev.parent->of_node, "qcom,rpm-msm8994"))
++		o->rpm = dev_get_drvdata(rpm->dev.parent);
++	put_device(&rpm->dev);
++	if (!o->rpm)
++		return -EPROBE_DEFER;
++	o->clocks[0].id = "iface";
++	o->clocks[1].id = "rbbmtimer";
++	o->clocks[2].id = "core";
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(o->clocks), o->clocks);
++	if (ret)
++		return ret;
++	src = devm_clk_get(dev, "source");
++	if (IS_ERR(src))
++		return PTR_ERR(src);
++	if (!clk_is_match(clk_get_parent(o->clocks[2].clk), src) ||
++	    clk_hw_is_prepared(__clk_get_hw(src)) || clk_round_rate(src, GPU_RATE) != GPU_RATE)
++		return -EBUSY;
++	rbbm = devm_ioremap(dev, 0xfdb00000, SZ_4K);
++	if (!rbbm)
++		return -ENOMEM;
++
++	ret = vote(dev, "gfx", 3, &gfx);
++	if (!ret)
++		ret = vote(dev, "cxrail", 4, NULL);
++	if (!ret)
++		ret = clk_set_rate(src, GPU_RATE);
++	if (!ret)
++		ret = clk_prepare_enable(src);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, stop_source, src);
++	if (ret)
++		return ret;
++	usleep_range(4000, 5000);
++	if (clk_get_rate(src) != GPU_RATE || clk_get_rate(o->clocks[2].clk) != GPU_RATE)
++		return -ERANGE;
++	ret = vote(dev, "gx", 0, NULL);
++	if (ret)
++		return ret;
++	usleep_range(4000, 5000);
++	ret = vote(dev, "cx", 0, NULL);
++	if (ret)
++		return ret;
++	/* Corner changes settle asynchronously. Keep the branches gated. */
++	msleep(150);
++	ret = dev_pm_domain_set_performance_state(gfx, 4);
++	if (ret)
++		return ret;
++	msleep(150);
++	ret = check_s2(dev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, drop_ebi, o);
++	if (ret)
++		return ret;
++	ret = ebi(o, QCOM_SMD_RPM_ACTIVE_STATE, 572ULL << 20);
++	if (!ret)
++		ret = ebi(o, QCOM_SMD_RPM_SLEEP_STATE, 572ULL << 20);
++	if (!ret)
++		ret = clk_bulk_prepare_enable(ARRAY_SIZE(o->clocks), o->clocks);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, stop_clocks, o);
++	if (ret)
++		return ret;
++	if (readl(rbbm) != 0x00010011)
++		return -ENODEV;
++	/* The SMMU is a supplier of Adreno, so its first restore precedes
++	 * a4xx_pm_resume(). Bring SP/TP up before exposing the domain.
++	 */
++	writel(0x778000, rbbm + RBBM_POWER_CNTL_IP);
++	ret = readl_poll_timeout(rbbm + RBBM_POWER_STATUS, val,
++				 (val & BIT(20)) && val != U32_MAX, 5, 2000);
++	if (ret)
++		return ret;
++	o->pd.name = "msm8994-oxili";
++	o->pd.flags = GENPD_FLAG_ALWAYS_ON;
++	ret = pm_genpd_init(&o->pd, NULL, false);
++	if (ret)
++		return ret;
++	ret = of_genpd_add_provider_simple(dev->of_node, &o->pd);
++	if (ret) {
++		pm_genpd_remove(&o->pd);
++		return ret;
++	}
++	/* No validated collapse sequence. Keep the provider until reboot. */
++	__module_get(THIS_MODULE);
++	dev_info(dev, "Oxili ready 180 MHz corner 4 S2=a1 EBI=572 MiB/s SP/TP on\n");
++	return 0;
++}
++
++static const struct of_device_id oxili_match[] = {
++	{ .compatible = "qcom,msm8994-gpu-power" }, {}
++};
++MODULE_DEVICE_TABLE(of, oxili_match);
++
++static struct platform_driver oxili_driver = {
++	.probe = oxili_probe,
++	.driver = {
++		.name = "msm8994-gpu-power",
++		.of_match_table = oxili_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(oxili_driver);
++MODULE_DESCRIPTION("MSM8994 fixed Oxili and GPU SMMU power supplier");
++MODULE_LICENSE("GPL");
