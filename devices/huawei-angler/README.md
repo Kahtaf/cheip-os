@@ -35,8 +35,11 @@ computer and a USB cable. Everything on the phone is erased.
    `androidboot.wifimacaddr`.
    Build lk2nd 23.1 for msm8994 with `lk2nd/0001-msm8994-smp.patch`
    (`lk2nd/SMP.md`).
-2. Make a Cheip OS rootfs (postmarketOS edge for huawei-angler with the
-   Cheip OS packages) as an ext4 image. Add to it: `files/rootfs-init` as
+2. Make a Cheip OS rootfs (postmarketOS edge for huawei-angler with
+   `postmarketos-ui-cheip`, which brings the browser's WebKit, GTK 4 and
+   PyGObject, plus `tzdata` for Settings > Date & time) as an ext4 image.
+   With only `cheip-shell` the browser closes at start and the clock
+   stays on UTC. Add to it: `files/rootfs-init` as
    `/init`, `out/mem` and `out/cyc` in `/usr/local/bin`, `cpuclk/setfreq.sh`,
    `probe.sh`, `stress.sh`, `out/angler_mx.ko` and `out/angler_s8.ko` in
    `/usr/local/lib/angler`, `SLINT_SCALE_FACTOR=2` in
