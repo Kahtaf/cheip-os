@@ -1,0 +1,47 @@
+From: Cheip OS angler port
+Subject: [PATCH] clk: qcom: keep the requested Oxili rate across prepare
+
+Apply the saved 180 MHz request on first prepare instead of the initial
+INT_MAX vote. Preserve sleep vote errors across rollback. The 8994 GX
+switch has no clamp register. Sequence its RPM supply and CX from the
+GPU power provider instead of touching MMCC offset zero.
+
+--- a/drivers/clk/qcom/clk-smd-rpm.c
++++ b/drivers/clk/qcom/clk-smd-rpm.c
+@@ -291,7 +291,7 @@
+ 	ret = clk_smd_rpm_set_rate_sleep(r, sleep_rate);
+ 	if (ret)
+ 		/* Undo the active set vote and restore it */
+-		ret = clk_smd_rpm_set_rate_active(r, peer_rate);
++		clk_smd_rpm_set_rate_active(r, peer_rate);
+ 
+ out:
+ 	if (!ret)
+@@ -345,8 +345,13 @@
+ 
+ 	guard(mutex)(&rpm_smd_clk_lock);
+ 
+-	if (!r->enabled)
++	if (!r->enabled) {
++		/* GFX3D source is programmed before its first consumer. */
++		if (r->rpm_res_type == QCOM_SMD_RPM_MEM_CLK &&
++		    r->rpm_clk_id == 1 && !r->active_only && !r->branch)
++			r->rate = rate;
+ 		return 0;
++	}
+ 
+ 	to_active_sleep(r, rate, &this_rate, &this_sleep_rate);
+ 
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -2376,9 +2376,7 @@
+ 		.name = "oxili_gx_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
+-	.parent = &oxili_cx_gdsc.pd,
+-	.flags = CLAMP_IO,
+-	.supply = "VDD_GFX",
++	/* No clamp register. The GPU supplier sequences S2B, GX then CX. */
+ };
+ 
+ static struct clk_regmap *mmcc_msm8994_clocks[] = {
