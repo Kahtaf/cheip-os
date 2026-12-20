@@ -1,0 +1,55 @@
+#!/bin/sh
+# Nexus 6P (huawei-angler): the mainline kernel and boot.img that start Cheip OS
+# from userdata. Runs on aarch64 Alpine (a container is fine; the kernel tree
+# needs a case-sensitive filesystem):
+#   docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh devices/huawei-angler/build.sh
+# Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+OUT=${OUT:-$HERE/out}
+W=${WORK:-/tmp/angler-build}
+KVER=6.16
+# pmaports linux-postmarketos-qcom-msm8994 6.16 config (commit a34ca2ee)
+PMA=https://gitlab.postmarketos.org/postmarketOS/pmaports/-/raw/a34ca2eeb66d7874d4f6193bc832e058457b3f00/device/testing/linux-postmarketos-qcom-msm8994
+CMDLINE=${CMDLINE:-console=tty0 nr_cpus=4 lk2nd.angler-smp clk_ignore_unused pd_ignore_unused nokaslr panic=10 lk2nd.pass-ramoops rdinit=/init}
+
+apk add --no-cache build-base bison flex clang lld llvm elfutils-dev openssl-dev \
+	perl python3 linux-headers findutils bash bc cpio xz gzip dtc busybox-static >/dev/null
+mkdir -p "$W" "$OUT"
+cd "$W"
+rm -rf linux-$KVER
+[ -f linux-$KVER.tar.gz ] || wget -q https://git.kernel.org/torvalds/t/linux-$KVER.tar.gz
+tar xzf linux-$KVER.tar.gz
+cd linux-$KVER
+for p in "$HERE"/kernel/*.patch; do echo "applying $(basename "$p")"; patch -p1 -s < "$p"; done
+wget -q -O .config $PMA/config-postmarketos-qcom-msm8994.aarch64
+./scripts/kconfig/merge_config.sh -m .config "$HERE/kernel/config-additions" >/dev/null
+MK="make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld"
+$MK olddefconfig >/dev/null
+$MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb
+
+# The angler bootloader picks an appended DTB by qcom,board-id. Mainline only
+# carries 8026; the stock kernel ships 8001 and 8019-8026, and no
+# qcom,pmic-id. Append one copy per board revision, without pmic-id.
+DTB=arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dtb
+cp arch/arm64/boot/Image.gz "$OUT/Image.gz-dtb"
+for id in 8001 8019 8020 8021 8022 8023 8024 8025 8026; do
+	cp $DTB "$W/v.dtb"
+	fdtput -d "$W/v.dtb" / qcom,pmic-id
+	fdtput -t u "$W/v.dtb" / qcom,board-id $id 0
+	cat "$W/v.dtb" >> "$OUT/Image.gz-dtb"
+done
+
+# initramfs: busybox and mount-init (mounts userdata, switch_root to its /init)
+R=$W/initramfs; rm -rf "$R"; mkdir -p "$R/bin"
+cp /bin/busybox.static "$R/bin/busybox"
+install -m755 "$HERE/files/mount-init" "$R/init"
+(cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$W/initramfs.gz"
+python3 "$HERE/files/mkbootimg.py" --kernel "$OUT/Image.gz-dtb" --ramdisk "$W/initramfs.gz" \
+	--base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset 0x02000000 \
+	--tags_offset 0x01e00000 --pagesize 4096 --cmdline "$CMDLINE" -o "$OUT/boot.img"
+
+# Static helpers for the rootfs: mem (MDP/PLL registers), cyc (CPU clock check)
+gcc -static -O2 -o "$OUT/mem" "$HERE/files/mem.c"
+gcc -static -O2 -o "$OUT/cyc" "$HERE/cpuclk/cyc.c"
+ls -l "$OUT"

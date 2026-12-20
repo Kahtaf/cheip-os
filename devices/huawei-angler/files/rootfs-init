@@ -1,0 +1,148 @@
+#!/bin/sh
+# Pre-init for the Cheip OS rootfs booted from RAM (fastboot boot). Then OpenRC.
+# Minimal test initramfs for the Nexus 6P (angler): no rootfs, nothing is
+# written to the phone's storage. It shows a console on screen, brings up
+# USB networking (CDC ECM, 172.16.42.1) and serves a shell and a report.
+
+mkdir -p /proc /sys /dev /tmp /run /www
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+LOG=/www/log.txt
+log() { echo "[cheip-test] $*" | tee -a $LOG > /dev/kmsg; }
+
+log "init started, $(cat /proc/uptime)"
+
+# ---- PMIC watchdog (qcom,pm8916-wdt): pet it; stopping the pets is our reboot ----
+# Mainline's PS_HOLD restart does not reset angler, so "reboot" is: stop the
+# petting daemon, re-arm with a 2 s timeout and let the PMIC warm-reset the phone.
+mkdir -p /usr/local/sbin; cat > /usr/local/sbin/wdreboot <<'EOS'
+#!/bin/sh
+echo "[cheip-test] wdreboot: resetting through the PMIC watchdog" > /dev/kmsg
+sync
+killall watchdog 2>/dev/null; sleep 1
+exec watchdog -F -T 2 -t 120 /dev/watchdog
+EOS
+chmod +x /usr/local/sbin/wdreboot
+if [ -e /dev/watchdog ]; then
+	watchdog -T 30 -t 5 /dev/watchdog && log "watchdog: petting /dev/watchdog (30 s)"
+else
+	log "watchdog: no /dev/watchdog"
+fi
+
+# ---- display: Samsung s6e3ha3, dual-DSI command mode ----
+# LK leaves MDP set up (VIG0 left half -> CTL0/DSI0, VIG1 right half -> CTL1/DSI1)
+# but a command-mode panel only updates when told to. Point both pipes at the
+# simplefb buffer (LK scans out from 0x3400000, simplefb is at 0x3401000),
+# flush, and kick CTL_START 60 times a second.
+MDP=0xfd901000
+M=/usr/local/bin/mem
+# Half resolution: the framebuffer is 720x1280 XRGB8888 at 0x3401000 (see DT).
+# Each VIG pipe fetches its 360-pixel-wide half and its QSEED2 scaler doubles
+# it (bilinear) to the panel's 720x2560 half. Values as drm/msm mdp5_plane.c.
+for pipe in "0x4000 0" "0x6000 360"; do
+	set -- $pipe; P=$((MDP + $1))
+	$M w $((P + 0x00)) $(( (1280 << 16) | 360 ))	# SRC_SIZE
+	$M w $((P + 0x04)) $(( (1280 << 16) | 720 ))	# SRC_IMG_SIZE
+	$M w $((P + 0x08)) $2				# SRC_XY
+	$M w $((P + 0x14)) 0x03401000			# SRC0_ADDR
+	$M w $((P + 0x24)) 2880				# SRC_YSTRIDE0
+	$M w $((P + 0x30)) 0x000236ff			# SRC_FORMAT XRGB8888
+	$M w $((P + 0x34)) 0x03020001			# SRC_UNPACK B G R X
+	for c in 0 1 2; do				# SW_PIX_EXT: repeat 1 right/bottom
+		$M w $((P + 0x100 + c * 16)) $((1 << 16))
+		$M w $((P + 0x104 + c * 16)) $((1 << 16))
+		$M w $((P + 0x108 + c * 16)) $(( (1281 << 16) | 361 ))
+	done
+	for o in 0x210 0x214 0x218 0x21c; do $M w $((P + o)) 0x100000; done	# phase step 0.5
+	$M w $((P + 0x204)) 0x50503			# SCALE_CONFIG: X/Y enable, bilinear
+	$M w $((P + 0x38)) 0x80000000			# SRC_OP_MODE: SW_PIX_EXT_OVERRIDE
+done
+/usr/local/bin/mem w $((MDP + 0x1018)) 0x1; /usr/local/bin/mem w $((MDP + 0x1218)) 0x2
+/usr/local/bin/mem k 60 $((MDP + 0x101c)) $((MDP + 0x121c)) &
+log "display: kicking MDP CTL0/CTL1 at 60 Hz"
+printf '\033[2J\033[H\n\n  Cheip OS bring-up on Nexus 6P (angler)\n  mainline %s\n\n' "$(uname -r)" > /dev/tty0
+
+# ---- USB gadget: CDC ECM (works on macOS without drivers) ----
+udc=""
+for i in $(seq 1 30); do
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$udc" ] && break
+	sleep 1
+done
+log "udc: ${udc:-none}"
+
+if [ -n "$udc" ]; then
+	G=/sys/kernel/config/usb_gadget/g1
+	mkdir -p $G
+	echo 0x18d1 > $G/idVendor
+	echo 0xd001 > $G/idProduct
+	mkdir -p $G/strings/0x409
+	echo "Cheip test" > $G/strings/0x409/manufacturer
+	echo "Nexus 6P angler test boot" > $G/strings/0x409/product
+	echo "$(cat /proc/sys/kernel/random/boot_id | cut -c1-8)" > $G/strings/0x409/serialnumber
+	mkdir -p $G/functions/ecm.usb0
+	echo 02:00:00:6a:6e:01 > $G/functions/ecm.usb0/dev_addr
+	echo 02:00:00:6a:6e:02 > $G/functions/ecm.usb0/host_addr
+	mkdir -p $G/configs/c.1/strings/0x409
+	echo "ECM" > $G/configs/c.1/strings/0x409/configuration
+	ln -s $G/functions/ecm.usb0 $G/configs/c.1/
+	# Serial shell for the Mac (/dev/cu.usbmodem*): needs no IP setup or sudo there.
+	mkdir -p $G/functions/acm.GS0
+	ln -s $G/functions/acm.GS0 $G/configs/c.1/
+	echo "$udc" > $G/UDC && log "gadget bound to $udc" || log "gadget bind FAILED"
+	sleep 1
+	ifc=$(cat $G/functions/ecm.usb0/ifname 2>/dev/null)
+	ifc=${ifc:-usb0}
+	ip link set lo up
+	ip addr add 172.16.42.1/24 dev $ifc
+	ip link set $ifc up
+	cat > /tmp/udhcpd.conf <<EOF
+start 172.16.42.2
+end 172.16.42.2
+interface $ifc
+option subnet 255.255.255.0
+lease_file /tmp/udhcpd.leases
+EOF
+	touch /tmp/udhcpd.leases
+	udhcpd /tmp/udhcpd.conf
+	telnetd -l /bin/sh -p 23
+	httpd -p 80 -h /www
+	log "network up on $ifc: telnet 172.16.42.1, http://172.16.42.1/log.txt"
+fi
+
+# ---- serial shell on the ACM port, respawned ----
+( while true; do
+	# A read/eval loop, not an interactive sh: ash's line editing sends ESC[6n
+	# at every prompt and blocks until the terminal answers. phone.py drives it.
+	[ -e /dev/ttyGS0 ] && setsid sh -c 'stty -F /dev/ttyGS0 raw -echo; exec < /dev/ttyGS0 > /dev/ttyGS0 2>&1; while IFS= read -r l; do eval "$l"; done'
+	sleep 1
+done ) &
+mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
+
+# No charger driver yet: don't run forever. /tmp/stay keeps it up.
+# ---- A53 cluster to 960 MHz (cpuclk/, verified on this phone) ----
+# Waits for the RPM power domains to sync, holds the MX vote the stock kernel
+# takes above 768 MHz, then switches to PLL1. setfreq.sh checks the boot
+# state first and leaves 768 MHz on any mismatch. Opt out: touch /etc/angler-768
+( d=/usr/local/lib/angler; f=$(cat /etc/angler-mhz 2>/dev/null || echo 960)
+  [ -e /etc/angler-768 ] && { echo "opted out"; exit 0; }
+  for i in $(seq 1 120); do
+	[ "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced 2>/dev/null)" = 1 ] && break; sleep 1
+  done
+  echo "rpmpd synced after ${i}s, target $f MHz"
+  insmod $d/angler_mx.ko && cd $d && /usr/bin/taskset -c 0 sh ./setfreq.sh "$f" 2>&1 | tail -3
+  sh ./probe.sh 2>/dev/null | grep nominal
+) > /var/log/angler-cpufreq.log 2>&1 &
+
+( LIMIT=1800; while sleep 30; do
+	[ "$(cut -d. -f1 /proc/uptime)" -ge $LIMIT ] && [ ! -e /tmp/stay ] && { log "time limit, rebooting"; reboot; }
+done ) &
+log "handing over to OpenRC (/sbin/init)"
+exec /sbin/init

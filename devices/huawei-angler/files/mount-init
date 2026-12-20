@@ -1,0 +1,15 @@
+#!/bin/busybox sh
+# Boot stage for Cheip OS on angler: mount the rootfs on userdata, hand over to
+# its /init (rootfs/rootfs-init: watchdog, display kick, USB shell, OpenRC).
+/bin/busybox mkdir -p /bin /proc /sys /dev /newroot
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
+echo "[cheip-test] mount-init: waiting for mmcblk1p44" > /dev/kmsg
+for i in $(seq 1 100); do [ -b /dev/mmcblk1p44 ] && break; sleep 0.1; done
+if mount -t ext4 -o rw /dev/mmcblk1p44 /newroot && [ -x /newroot/init ]; then
+	echo "[cheip-test] mount-init: switching to the rootfs" > /dev/kmsg
+	umount /proc /sys /dev
+	exec switch_root /newroot /init
+fi
+echo "[cheip-test] mount-init: no rootfs on mmcblk1p44, resetting" > /dev/kmsg
+sleep 5; reboot -f
