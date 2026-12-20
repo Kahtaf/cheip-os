@@ -1,0 +1,104 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: msm8994-huawei-angler: add the touchscreen
+
+What: the Synaptics touch controller (RMI4 over I2C, 0x70 on blsp1_i2c2),
+its two supplies from the RPM (L22 3.1 V, L30 1.85 V) and its pins.
+Why: the panel's touch sensor. Values from the stock VN2 device tree
+(synaptics,dsx25-i2c: irq gpio 77, reset gpio 96 active low, vbus gpio 38,
+x and y flipped, 1440x2560). blsp1_dma fails to probe, so the bus runs
+without DMA.
+How tested: on a Nexus 6P (ANGLER-VN2) the controller probes as
+"Synaptics S3718AR" (RMI4 F01, F12, F55, F51).
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -185,3 +185,89 @@
+ 		timeout-sec = <60>;
+ 	};
+ };
++
++/* Only the rails this file uses: anything listed and unused is turned off at late boot. */
++&rpm_requests {
++	regulators-0 {
++		compatible = "qcom,rpm-pm8994-regulators";
++
++		pm8994_l22: l22 {
++			regulator-min-microvolt = <3100000>;
++			regulator-max-microvolt = <3100000>;
++		};
++
++		pm8994_l30: l30 {
++			regulator-min-microvolt = <1850000>;
++			regulator-max-microvolt = <1850000>;
++		};
++	};
++};
++
++&tlmm {
++	ts_int_default: ts-int-default-state {
++		pins = "gpio77";
++		function = "gpio";
++		drive-strength = <6>;
++		bias-pull-up;
++	};
++
++	ts_reset_default: ts-reset-default-state {
++		pins = "gpio96";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-pull-up;
++	};
++
++	/*
++	 * Touch reset, active low. rmi4_i2c does not handle reset-gpios, and the
++	 * bootloader leaves it asserted: without this the controller never ACKs.
++	 */
++	ts-reset-hog {
++		gpio-hog;
++		gpios = <96 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "ts-reset-n";
++	};
++
++	/* Stock "synaptics,vbus-gpio": driven high while the controller is powered. */
++	ts-vbus-hog {
++		gpio-hog;
++		gpios = <38 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "ts-vbus";
++	};
++};
++
++&blsp1_i2c2 {
++	status = "okay";
++	/* blsp1_dma (BAM) fails to probe (-EINVAL) and would defer I2C forever: use PIO. */
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
++
++	touchscreen@70 {
++		compatible = "syna,rmi4-i2c";
++		reg = <0x70>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		interrupts-extended = <&tlmm 77 IRQ_TYPE_EDGE_FALLING>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&ts_int_default &ts_reset_default>;
++
++		vdd-supply = <&pm8994_l22>;
++		vio-supply = <&pm8994_l30>;
++
++		syna,reset-delay-ms = <200>;
++		syna,startup-delay-ms = <200>;
++
++		rmi4-f01@1 {
++			reg = <0x01>;
++			syna,nosleep-mode = <1>;
++		};
++
++		rmi4-f12@12 {
++			reg = <0x12>;
++			syna,sensor-type = <1>;
++		};
++	};
++};
