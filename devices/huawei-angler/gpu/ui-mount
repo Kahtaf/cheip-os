@@ -28,6 +28,9 @@ G=$R/angler-gpu
 [ ! -L "$G" ] && mkdir -p "$G" || rescue staging
 mount -t tmpfs -o size=32m,mode=755 tmpfs "$G" || rescue staging
 cp -a /ui/. "$G/" || rescue payload
+# brcmfmac requests its firmware asynchronously. Keep the initramfs copy
+# available during early probe and retain the whole tree for late requests.
+cp -a /lib/firmware/. "$G/lib/firmware/" || rescue firmware
 # Use this kernel's CPU helpers for the existing 1555.2 MHz hook.
 for m in angler_mx angler_s8; do
 	dst=$R/usr/local/lib/angler/$m.ko
@@ -38,5 +41,9 @@ done
 # Invoke the probe after the installed init brings up ACM and the watchdog.
 sed '/^exec \/sbin\/init$/i sh /angler-gpu/ui-start' "$R/init" >"$G/init" || rescue hook
 chmod 755 "$G/init" || rescue mode
+# Avoid tearing down the old root mid-request. A missing radio must not
+# prevent USB or the watchdog starting. Set the path even on CPU boots.
+for i in $(seq 1 50); do [ -e /sys/class/net/wlan0 ] && break; sleep 0.1; done
+echo /angler-gpu/lib/firmware >/sys/module/firmware_class/parameters/path || rescue firmware-path
 umount /proc /sys /dev
 exec switch_root /newroot /angler-gpu/init

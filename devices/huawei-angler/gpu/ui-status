@@ -8,7 +8,16 @@ echo "uptime=$up"
 echo "driver=$(basename "$(readlink /sys/class/drm/card0/device/driver)")"
 echo "watchdog=$(pidof watchdog)"
 echo "kicker=$(pidof mem)"
-[ ! -e /sys/class/net/wlan0 ] || echo wifi=wlan0
+if [ -e /sys/class/net/wlan0 ] && [ "$(basename "$(readlink /sys/class/net/wlan0/device/driver)")" = brcmfmac ]; then
+	echo wifi=wlan0
+fi
+fw=$G/lib/firmware
+if [ "$(cat /sys/module/firmware_class/parameters/path)" = "$fw" ] &&
+   [ -s "$fw/brcm/brcmfmac4358-pcie.bin" ] &&
+   [ -s "$fw/brcm/brcmfmac4358-pcie.huawei,angler.txt" ] &&
+   [ -s "$fw/regulatory.db" ] && [ -s "$fw/regulatory.db.p7s" ]; then
+	echo wifi-firmware=ready
+fi
 [ ! -r /sys/class/rtc/rtc0/since_epoch ] || echo rtc=present
 [ ! -x /usr/local/sbin/angler-rtc ] || echo rtc-helper=present
 [ ! -e /sys/class/bluetooth/hci0 ] || echo bluetooth=hci0
