@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+G=/angler-gpu
+cd "$G"
+test -e /usr/lib/libgbm.so.1
+test -e /usr/lib/libEGL.so.1
+test -e /usr/lib/libGLESv2.so.2
+for n in $(seq 1 80); do
+	[ "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced 2>/dev/null)" = 1 ] && break
+	sleep 0.1
+done
+test "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced)" = 1
+echo "$G/lib/firmware" >/sys/module/firmware_class/parameters/path
+for mod in drm_display_helper drm_exec gpu-sched mdt_loader msm8994-gpu-power ocmem msm; do
+	echo "loading $mod"
+	insmod "$G/lib/$mod.ko"
+done
+for n in $(seq 1 50); do
+	[ -c /dev/dri/renderD128 ] && break
+	sleep 0.1
+done
+test -c /dev/dri/renderD128
+export MESA_SHADER_CACHE_DISABLE=true
+./gles
+./gles kmsro
+if [ -e overlay ]; then
+	# Independent Mesa utility report. The two pixel tests above decide
+	# whether the UI can use GL, even on rootfs builds without mesa-utils.
+	if command -v eglinfo >/dev/null; then
+		timeout 8 eglinfo -B -a gles -p gbm >egl.log 2>&1 || echo "eglinfo unavailable"
+	else
+		echo "eglinfo missing (mesa-utils)"
+	fi
+fi

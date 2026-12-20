@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build both VN2 Cheip images from the same kernel and GPU modules.
+set -eu
+D=$(cd "$(dirname "$0")/.." && pwd)
+: "${OUT:?}" "${W:?}" "${CMDLINE:?}"
+R=$W/ui-initramfs
+rm -rf "$R"
+mkdir -p "$R/bin" "$R/ui" "$OUT"
+for option in BRCMFMAC BRCMFMAC_PCIE OVERLAY_FS PM8916_WATCHDOG DRM_SIMPLEDRM; do
+	grep -qx "CONFIG_$option=y" .config
+done
+sh "$D/gpu/stage.sh" "$R/ui"
+MK='make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld'
+$MK -s modules_prepare
+cp vmlinux.symvers Module.symvers
+rm -rf "$W/mx"
+cp -r "$D/cpuclk/mx" "$W/mx"
+$MK -s M="$W/mx" modules
+for m in angler_mx angler_s8; do
+	llvm-strip --strip-debug "$W/mx/$m.ko" -o "$R/ui/$m.ko"
+done
+gcc -Wall -Wextra -Werror -O2 "$D/gpu/gles.c" -o "$R/ui/gles" \
+	$(pkg-config --cflags --libs libdrm gbm egl glesv2)
+cp /bin/busybox.static "$R/bin/busybox"
+sh "$D/files/install-wifi-fw.sh" "$R"
+cp /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s "$R/lib/firmware/"
+install -m755 "$D/gpu/ui-mount" "$R/init"
+install -m755 "$D/gpu/init" "$R/rescue"
+for script in ui-start ui-probe ui-status; do
+	install -m755 "$D/gpu/$script" "$R/ui/$script"
+	"$R/bin/busybox" sh -n "$R/ui/$script"
+done
+"$R/bin/busybox" sh -n "$R/init"
+for name in boot gpu-ui-test; do
+	[ "$name" != gpu-ui-test ] || touch "$R/ui/overlay"
+	(cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$W/ui-initramfs.gz"
+	python3 "$D/files/mkbootimg.py" --kernel "$OUT/Image-gpu.gz-dtb" --ramdisk "$W/ui-initramfs.gz" \
+		--base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset 0x02000000 \
+		--tags_offset 0x01e00000 --pagesize 4096 --cmdline "$CMDLINE" -o "$OUT/$name.img"
+	sha256sum "$OUT/$name.img"
+done

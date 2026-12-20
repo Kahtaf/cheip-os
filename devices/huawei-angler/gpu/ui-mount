@@ -1,0 +1,42 @@
+#!/bin/busybox sh
+# Board 8023 only. Keep the installed session, firmware and CPU modules intact.
+/bin/busybox mkdir -p /bin /proc /sys /dev /newroot /lower /ram
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+rescue() {
+	echo "[angler-ui] rescue $*" >/dev/kmsg
+	umount /sys /proc /dev
+	exec /rescue
+}
+for i in $(seq 1 100); do [ -b /dev/mmcblk1p44 ] && break; sleep 0.1; done
+if [ -e /ui/overlay ]; then
+	mount -t ext4 -o ro,noload /dev/mmcblk1p44 /lower || rescue userdata
+	mount -t tmpfs -o size=512m tmpfs /ram || rescue tmpfs
+	mkdir /ram/upper /ram/work || rescue upper
+	mount -t overlay overlay -o lowerdir=/lower,upperdir=/ram/upper,workdir=/ram/work /newroot || rescue overlay
+	: >/newroot/etc/fstab || rescue fstab
+	touch /newroot/var/lib/cheip/grown || rescue growth
+else
+	mount -t ext4 -o rw /dev/mmcblk1p44 /newroot || rescue userdata
+fi
+R=/newroot
+G=$R/angler-gpu
+[ -x "$R/init" ] && grep -qx 'exec /sbin/init' "$R/init" || rescue init
+[ ! -L "$G" ] && mkdir -p "$G" || rescue staging
+mount -t tmpfs -o size=32m,mode=755 tmpfs "$G" || rescue staging
+cp -a /ui/. "$G/" || rescue payload
+# Use this kernel's CPU helpers for the existing 1555.2 MHz hook.
+for m in angler_mx angler_s8; do
+	dst=$R/usr/local/lib/angler/$m.ko
+	if [ -f "$dst" ]; then
+		mount -o bind "$G/$m.ko" "$dst" || rescue "$m"
+	fi
+done
+# Invoke the probe after the installed init brings up ACM and the watchdog.
+sed '/^exec \/sbin\/init$/i sh /angler-gpu/ui-start' "$R/init" >"$G/init" || rescue hook
+chmod 755 "$G/init" || rescue mode
+umount /proc /sys /dev
+exec switch_root /newroot /angler-gpu/init

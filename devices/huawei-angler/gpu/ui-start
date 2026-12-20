@@ -1,0 +1,42 @@
+#!/bin/sh
+# Called from pre-init. A missing or failed GPU must not block OpenRC.
+G=/angler-gpu
+if [ -e "$G/overlay" ]; then
+	# A modeset lock or a wedged fdinfo query must never block USB.
+	( while sleep 2; do
+		sh "$G/ui-status" >"$G/sample.new" 2>/dev/null
+		mv "$G/sample.new" "$G/sample"
+	done ) </dev/null >/dev/null 2>&1 &
+	( sleep 150; exec /usr/local/sbin/wdreboot ) </dev/null >/dev/null 2>&1 &
+fi
+log() { echo "[angler-ui] $*" >/dev/kmsg; echo "$*" >>"$G/result"; }
+log "start"
+session=/usr/libexec/cheip/cheip-session
+# Preserve the session's existing two-crash fallback. A render node can
+# exist even when shaders or sharing fail, so gate GL after shell.env.
+if ! grep -qx 'exec "\$BIN"' "$session" ||
+   ! sed '/^exec "\$BIN"$/i [ -e /angler-gpu/ready ] || export SLINT_BACKEND=linuxkms-software' "$session" >"$G/session" ||
+   ! chmod 755 "$G/session" || ! mount -o bind "$G/session" "$session"; then
+	log "CPU session hook unavailable"
+	exit 0
+fi
+if [ -e /var/lib/cheip/gpu-ui-off ] || [ -e /etc/angler-gpu-off ] ||
+   ! pidof watchdog >/dev/null; then
+	log "CPU disabled or no watchdog"
+	exit 0
+fi
+# Start in the background so even a driver stuck in uninterruptible sleep
+# cannot hold up PID 1. Only this parent can enable GL for the session.
+( sh "$G/ui-probe"; echo "$?" >"$G/exit" ) >"$G/probe.log" 2>&1 &
+for i in $(seq 1 400); do
+	if [ -s "$G/exit" ]; then
+		if [ "$(cat "$G/exit")" = 0 ]; then
+			touch "$G/ready" && log "GPU ready"
+		else
+			log "CPU probe failed"
+		fi
+		exit 0
+	fi
+	sleep 0.1
+done
+log "CPU probe deadline"

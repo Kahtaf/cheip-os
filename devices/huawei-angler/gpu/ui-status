@@ -1,0 +1,30 @@
+#!/bin/sh
+set -u
+G=/angler-gpu
+echo "root=$(awk '$2=="/" {print $3}' /proc/mounts)"
+echo "usb=$(cat /sys/class/udc/*/state)"
+echo "uptime=$(cut -d. -f1 /proc/uptime)"
+echo "driver=$(basename "$(readlink /sys/class/drm/card0/device/driver)")"
+echo "watchdog=$(pidof watchdog)"
+echo "kicker=$(pidof mem)"
+[ ! -e /sys/class/net/wlan0 ] || echo wifi=wlan0
+grep -E 'A53 nominal=|target' /var/log/angler-cpufreq.log 2>/dev/null |tail -2
+cat "$G/result"
+pid=$(pidof cheip-shell) || exit 0
+case "$pid" in *" "*) exit 1 ;; esac
+echo "shell=$pid"
+tr '\000' '\n' <"/proc/$pid/environ" |grep -E '^SLINT_(BACKEND|SCALE_FACTOR)='
+for n in gpu-ui-started gpu-ui-fails; do
+	echo "$n=$(cat /run/user/1000/$n 2>/dev/null)"
+done
+for fd in /proc/"$pid"/fd/*; do
+	case "$(readlink "$fd")" in
+	/dev/dri/*)
+		echo "drm=$(readlink "$fd")"
+		grep -E '^drm-(driver|engine-gpu|resident-|memory-)' "/proc/$pid/fdinfo/${fd##*/}"
+		;;
+	esac
+done
+grep -E 'Using (FemtoVG OpenGL|Software) renderer' /var/log/cheip-shell.log |tail -1
+awk -v pid="$pid" '$2==pid {print "client=" $2 " master=" $4}' /sys/kernel/debug/dri/0/clients
+grep -E '^[[:space:]]*(active=|enable=|mode: ")' /sys/kernel/debug/dri/0/state |head -4

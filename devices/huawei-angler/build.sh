@@ -5,6 +5,7 @@
 #   docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh devices/huawei-angler/build.sh
 # Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc,
 # angler_mx.ko, angler_s8.ko.
+# GPU_UI=1 builds VN2 rootfs images with the A430 enabled and a CPU fallback.
 # GPU_TEST=1 builds only the RAM-bootable board 8023 render test.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,8 +18,18 @@ CMDLINE=${CMDLINE:-console=tty0 nr_cpus=4 lk2nd.angler-smp clk_ignore_unused pd_
 
 apk add --no-cache build-base bison flex clang lld llvm elfutils-dev openssl-dev \
 	perl python3 linux-headers findutils bash bc cpio xz gzip dtc busybox-static wireless-regdb curl >/dev/null
-if [ "${GPU_TEST:-0}" = 1 ]; then
+GPU_TEST=${GPU_TEST:-0}
+GPU_UI=${GPU_UI:-0}
+case "$GPU_TEST:$GPU_UI" in
+	0:0) gpu=0 ;;
+	1:0|0:1) gpu=1 ;;
+	*) echo "Select either GPU_TEST=1 or GPU_UI=1" >&2; exit 1 ;;
+esac
+if [ "$gpu" = 1 ]; then
 	apk add --no-cache kmod >/dev/null
+fi
+if [ "$GPU_UI" = 1 ]; then
+	apk add --no-cache libdrm-dev mesa-dev pkgconf >/dev/null
 fi
 mkdir -p "$W" "$OUT"
 cd "$W"
@@ -28,22 +39,28 @@ tar xzf linux-$KVER.tar.gz
 cd linux-$KVER
 for p in "$HERE"/kernel/*.patch; do
 	case $(basename "$p") in
-		001[789]-*|002[0123]-*) [ "${GPU_TEST:-0}" = 1 ] || continue ;;
+		000[1-9]-*|001[0-6]-*) ;;
+		001[789]-*|002[0123]-*) [ "$gpu" = 1 ] || continue ;;
+		*) [ "$GPU_UI" = 1 ] && continue ;;
 	esac
 	echo "applying $(basename "$p")"
 	patch -p1 -s < "$p"
 done
 wget -q -O .config $PMA/config-postmarketos-qcom-msm8994.aarch64
 set -- "$HERE/kernel/config-additions"
-if [ "${GPU_TEST:-0}" = 1 ]; then
+if [ "$gpu" = 1 ]; then
 	set -- "$@" "$HERE/gpu/config"
+	[ "$GPU_UI" = 0 ] || set -- "$@" "$HERE/gpu/ui-config"
 fi
 ./scripts/kconfig/merge_config.sh -m .config "$@" >/dev/null
 MK="make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld"
 $MK olddefconfig >/dev/null
-if [ "${GPU_TEST:-0}" = 1 ]; then
+if [ "$gpu" = 1 ]; then
 	$MK -j"$(nproc)" Image.gz
 	export OUT W CMDLINE
+	if [ "$GPU_UI" = 1 ]; then
+		exec sh "$HERE/gpu/ui-package.sh"
+	fi
 	exec sh "$HERE/gpu/package.sh"
 fi
 $MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb

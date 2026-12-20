@@ -1,0 +1,4 @@
+# Everyday rootfs and the disposable userdata overlay both need Wi-Fi.
+CONFIG_BRCMFMAC=y
+CONFIG_BRCMFMAC_PCIE=y
+CONFIG_OVERLAY_FS=y
