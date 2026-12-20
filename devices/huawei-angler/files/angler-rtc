@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stock PM8994 denies time writes. Keep a signed offset on userdata instead.
+# Call save only after a successful manual or network time update, restore
+# before Cheip's last-time fallback. No hardware writes are performed.
+set -eu
+state=/var/lib/cheip/rtc-offset
+raw=$(cat /sys/class/rtc/rtc0/since_epoch)
+case "$raw" in ''|*[!0-9]*) exit 1;; esac
+case "${1:-}" in
+    save)
+        umask 077
+        mkdir -p "${state%/*}"
+        tmp=$(mktemp "$state.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s\n' "$(( $(date +%s) - raw ))" > "$tmp"
+        mv "$tmp" "$state"
+        ;;
+    restore)
+        [ -s "$state" ] || exit 0
+        offset=$(cat "$state")
+        case "${offset#-}" in ''|*[!0-9]*) exit 1;; esac
+        date -s "@$((raw + offset))"
+        ;;
+    *) echo "usage: angler-rtc save|restore" >&2; exit 2;;
+esac
