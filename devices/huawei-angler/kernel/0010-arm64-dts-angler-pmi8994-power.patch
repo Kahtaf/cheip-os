@@ -1,0 +1,79 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: angler: describe PMI8994 charging and battery
+
+What: include PMI8994 and add the USB charger and gauge on SID 2.
+Why: stock VN2 DTB 06 (8023) has SMBCHG at 0x1000 and FG at 0x4000.
+Use the stock interrupt tuples, 3400 mV FG cutoff, 100 mA termination
+and 3450 mAh / 4400 mV design values common to Sunwoda ATL (22 kohm)
+and Scud Sony (68 kohm). Their profiles differ, so keep firmware SRAM.
+Use 4200 mV and 1000 mA FCC in place of stock 4400 mV and 3200 mA.
+USB input is limited to 1000 mA on CDP/DCP and 500 mA otherwise.
+How tested: built msm8994-huawei-angler-rev-101.dtb and the appended
+board-id images with build.sh on Linux 6.16. No on-device validation.
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -9,6 +9,7 @@
+ 
+ #include "msm8994.dtsi"
+ #include "pm8994.dtsi"
++#include "pmi8994.dtsi"
+ 
+ / {
+ 	model = "Huawei Nexus 6P";
+@@ -21,6 +22,18 @@
+ 
+ 	aliases {
+ 		serial0 = &blsp1_uart2;
++	};
++
++	battery: battery {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		charge-full-design-microamp-hours = <3450000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4400000>;
++		charge-term-current-microamp = <100000>;
++		/* Conservative test limits for both VN2 battery variants. */
++		constant-charge-current-max-microamp = <1000000>;
++		constant-charge-voltage-max-microvolt = <4200000>;
+ 	};
+ 
+ 	chosen {
+@@ -249,3 +262,36 @@
+ 		};
+ 	};
+ };
++
++&spmi_bus {
++	pmic@2 {
++		charger@1000 {
++			compatible = "qcom,pmi8994-smbchg";
++			reg = <0x1000>;
++			interrupts = <2 0x13 2 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x13 1 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 0 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 1 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 2 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 3 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 4 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x12 6 IRQ_TYPE_EDGE_BOTH>,
++				     <2 0x10 7 IRQ_TYPE_EDGE_RISING>,
++				     <2 0x10 0 IRQ_TYPE_EDGE_BOTH>;
++			interrupt-names = "usbin-src-det", "usbin-ov",
++					  "batt-hot", "batt-warm", "batt-cold",
++					  "batt-cool", "batt-ov", "batt-missing",
++					  "chg-tcc-thr", "chg-error";
++			qcom,fuel-gauge = <&pmi8994_fg>;
++			input-current-limit-microamp = <1000000>;
++		};
++
++		pmi8994_fg: fuel-gauge@4000 {
++			compatible = "qcom,pmi8994-fg";
++			reg = <0x4000>;
++			interrupts = <2 0x40 4 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "soc-delta";
++			monitored-battery = <&battery>;
++		};
++	};
++};

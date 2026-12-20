@@ -1,0 +1,375 @@
+From: Cheip OS angler port
+Subject: [PATCH] power: supply: add the PMI8994 fuel gauge
+
+What: independent built-in QPNP fuel gauge. Read monotonic SOC and SRAM
+temperature, voltage and signed current. Notify on delta SOC. Linux 6.16
+exposes the design values from monitored-battery automatically.
+Why: report battery telemetry without guessing which VN2 pack is fitted.
+Keep the firmware profile, coefficients and sense configuration. Only
+write MEMIF request, read-mode and address registers, never SRAM data.
+The build script restores every patched path from the 6.16 archive.
+Share qcom_smbb.c under independent guards so rebuilding works, including
+with SMBB and extcon disabled. SMBB cannot be modular in this arrangement.
+
+Adapted from drivers/power/supply/qcom-pmi8994-fg.c at
+Link: https://github.com/msm8994-mainline/linux/commit/e430d991703e45c57cecaa45f83c0fefd82b7b3b
+Cross-checked with drivers/power/qpnp-fg.c at
+Link: https://github.com/LineageOS/android_kernel_huawei_angler/commit/e8c57cdbe230b5afe8b444a0258864091c0335d1
+
+How tested: built Linux 6.16 arm64 with LLVM in Alpine 3.22 using the
+pmOS msm8994 config and build.sh. No on-device validation.
+---
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -696,6 +696,16 @@
+ 	  configuration is required for loading, see the devicetree
+ 	  documentation for more detail.  The base name for this driver is
+ 	  'pm8941_charger'.
++
++config BATTERY_QCOM_PMI8994_FG
++	bool "Qualcomm PMI8994 fuel gauge"
++	depends on POWER_SUPPLY=y && MFD_SPMI_PMIC=y && OF
++	depends on CHARGER_QCOM_SMBB != m
++	help
++	  Read the PMI8994 gauge with the profile left by the boot firmware.
++	  Report charge, voltage, current and temperature without replacing
++	  the battery profile. The driver shares a compilation unit with SMBB.
++	  Enable this for the built-in PMI8994 charger on Huawei angler.
+ 
+ config BATTERY_PM8916_BMS_VM
+ 	tristate "Qualcomm PM8916 BMS-VM support"
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -89,6 +89,7 @@
+ obj-$(CONFIG_CHARGER_MP2629)	+= mp2629_charger.o
+ obj-$(CONFIG_CHARGER_MT6360)	+= mt6360_charger.o
+ obj-$(CONFIG_CHARGER_MT6370)	+= mt6370-charger.o
++obj-$(CONFIG_BATTERY_QCOM_PMI8994_FG)	+= qcom_smbb.o
+ obj-$(CONFIG_CHARGER_QCOM_SMBB)	+= qcom_smbb.o
+ obj-$(CONFIG_BATTERY_PM8916_BMS_VM)	+= pm8916_bms_vm.o
+ obj-$(CONFIG_CHARGER_PM8916_LBC)	+= pm8916_lbc.o
+--- a/drivers/power/supply/qcom_smbb.c
++++ b/drivers/power/supply/qcom_smbb.c
+@@ -29,6 +29,7 @@
+ #include <linux/extcon-provider.h>
+ #include <linux/regulator/driver.h>
+ 
++#if IS_ENABLED(CONFIG_CHARGER_QCOM_SMBB)
+ #define SMBB_CHG_VMAX		0x040
+ #define SMBB_CHG_VSAFE		0x041
+ #define SMBB_CHG_CFG		0x043
+@@ -1027,4 +1028,314 @@
+ module_platform_driver(smbb_charger_driver);
+ 
+ MODULE_DESCRIPTION("Qualcomm Switch-Mode Battery Charger and Boost driver");
++#endif /* CONFIG_CHARGER_QCOM_SMBB */
++
++#ifdef CONFIG_BATTERY_QCOM_PMI8994_FG
++/*
++ * PMI8994 QPNP fuel gauge, adapted from msm8994-mainline/qcom-pmi8994-fg.c.
++ * Use the boot firmware's profile. Never write SRAM or restart the gauge.
++ */
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++
++#define FG_SOC_BASE			0x4000
++#define FG_BATT_BASE			0x4100
++#define FG_MEMIF_BASE			0x4400
++
++#define REG_PERPH_SUBTYPE		0x05
++#define REG_INT_RT_STS			0x10
++
++#define FG_SUBTYPE_SOC			0x09
++#define FG_SUBTYPE_BATT			0x0a
++#define FG_SUBTYPE_MEMIF		0x0c
++
++#define SOC_MONOTONIC_SOC		0x09
++#define MEM_INTF_CFG			0x40
++#define MEM_INTF_CTL			0x41
++#define MEM_INTF_ADDR_LSB		0x42
++
++#define MEM_INTF_RD_DATA0		0x4c
++#define RIF_MEM_ACCESS_REQ		BIT(7)
++#define MEM_AVAIL_BIT			BIT(0)
++
++#define BATT_TEMP_ADDR			0x550
++#define BATT_TEMP_OFF			2
++#define VOLTAGE_ADDR			0x5cc
++#define VOLTAGE_OFF			1
++#define CURRENT_OFF			3
++#define LSB_16B_NUM			152587
++#define LSB_16B_DEN			1000
++#define TEMP_LSB_16B			625
++#define DECIKELVIN			2730
++
++#define FULL_SOC_RAW			0xff
++
++#define MAX_SOC_TRIES			5
++
++struct pmi8994_fg {
++	struct regmap *regmap;
++	struct mutex lock;
++	struct power_supply *psy;
++};
++
++static int fg_read_u16_sram(struct pmi8994_fg *fg, u16 address, int offset,
++			    u16 *out)
++{
++	unsigned int sts;
++	u8 buf[2];
++	int rc, release, i = 0;
++
++	/* Current starts at byte 3 and spans two words. Keep one grant. */
++	mutex_lock(&fg->lock);
++	rc = regmap_set_bits(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CFG,
++			     RIF_MEM_ACCESS_REQ);
++	if (rc)
++		goto unlock;
++
++	rc = regmap_read_poll_timeout(fg->regmap, FG_MEMIF_BASE + REG_INT_RT_STS,
++				      sts, sts & MEM_AVAIL_BIT, 1500, 1500000);
++	if (rc)
++		goto release;
++
++	/* Single word read mode, no burst and no write enable. */
++	rc = regmap_write(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CTL, 0);
++	if (rc)
++		goto release;
++
++	while (i < 2) {
++		u8 addr[] = { address & 0xff, address >> 8 };
++		int chunk = min(2 - i, 4 - offset);
++
++		rc = regmap_bulk_write(fg->regmap, FG_MEMIF_BASE + MEM_INTF_ADDR_LSB,
++				       addr, sizeof(addr));
++		if (rc)
++			goto release;
++		rc = regmap_bulk_read(fg->regmap, FG_MEMIF_BASE + MEM_INTF_RD_DATA0 + offset,
++				      &buf[i], chunk);
++		if (rc)
++			goto release;
++		address += 4;
++		offset = 0;
++		i += chunk;
++	}
++	*out = buf[0] | (buf[1] << 8);
++release:
++	release = regmap_clear_bits(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CFG,
++				    RIF_MEM_ACCESS_REQ);
++	if (!rc)
++		rc = release;
++unlock:
++	mutex_unlock(&fg->lock);
++	return rc;
++}
++
++static int fg_get_monotonic_soc(struct pmi8994_fg *fg)
++{
++	u8 cap[2];
++	int rc, tries = 0;
++
++	while (tries < MAX_SOC_TRIES) {
++		rc = regmap_bulk_read(fg->regmap, FG_SOC_BASE + SOC_MONOTONIC_SOC,
++				      cap, sizeof(cap));
++		if (rc)
++			return rc;
++		if (cap[0] == cap[1])
++			return cap[0];
++		tries++;
++	}
++
++	return -EINVAL;
++}
++
++static int fg_capacity_pct(struct pmi8994_fg *fg)
++{
++	int msoc = fg_get_monotonic_soc(fg);
++
++	if (msoc < 0)
++		return msoc;
++	if (msoc == 0)
++		return 0;
++	if (msoc == FULL_SOC_RAW)
++		return 100;
++	return DIV_ROUND_CLOSEST((msoc - 1) * 98, FULL_SOC_RAW - 2) + 1;
++}
++
++static int fg_batt_temp_decidegc(struct pmi8994_fg *fg, int *temp)
++{
++	u16 raw;
++	int rc;
++
++	rc = fg_read_u16_sram(fg, BATT_TEMP_ADDR, BATT_TEMP_OFF, &raw);
++	if (rc)
++		return rc;
++	*temp = (raw * TEMP_LSB_16B / 1000) - DECIKELVIN;
++	return 0;
++}
++
++static int fg_voltage_uv(struct pmi8994_fg *fg, int *uv)
++{
++	u16 raw;
++	int rc;
++
++	rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, VOLTAGE_OFF, &raw);
++	if (rc)
++		return rc;
++	*uv = div_u64((u64)raw * LSB_16B_NUM, LSB_16B_DEN);
++	return 0;
++}
++
++static int fg_current_ua(struct pmi8994_fg *fg, int *ua)
++{
++	u16 raw;
++	s16 sraw;
++	int rc;
++
++	rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, CURRENT_OFF, &raw);
++	if (rc)
++		return rc;
++	sraw = (s16)raw;
++	/* The PMIC counts discharge as positive. */
++	*ua = -div_s64((s64)sraw * LSB_16B_NUM, LSB_16B_DEN);
++	return 0;
++}
++
++static void fg_external_power_changed(struct power_supply *psy)
++{
++	power_supply_changed(psy);
++}
++
++static int fg_get_property(struct power_supply *psy,
++			   enum power_supply_property psp,
++			   union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++	int rc;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++	case POWER_SUPPLY_PROP_HEALTH:
++		rc = power_supply_get_property_from_supplier(psy, psp, val);
++		if (rc == -ENODEV) {
++			val->intval = psp == POWER_SUPPLY_PROP_STATUS ?
++				POWER_SUPPLY_STATUS_UNKNOWN : POWER_SUPPLY_HEALTH_UNKNOWN;
++			return 0;
++		}
++		return rc;
++	case POWER_SUPPLY_PROP_PRESENT: {
++		unsigned int sts;
++
++		rc = regmap_read(fg->regmap, FG_BATT_BASE + REG_INT_RT_STS, &sts);
++		if (!rc)
++			val->intval = !(sts & BIT(6)); /* batt-missing */
++		return rc;
++	}
++	case POWER_SUPPLY_PROP_CAPACITY:
++		rc = fg_capacity_pct(fg);
++		if (rc < 0)
++			return rc;
++		val->intval = rc;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return fg_voltage_uv(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		return fg_current_ua(fg, &val->intval);
++	case POWER_SUPPLY_PROP_TEMP:
++		return fg_batt_temp_decidegc(fg, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static enum power_supply_property fg_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_HEALTH,
++};
++
++static const struct power_supply_desc fg_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = fg_props,
++	.num_properties = ARRAY_SIZE(fg_props),
++	.get_property = fg_get_property,
++	.external_power_changed = fg_external_power_changed,
++};
++
++static irqreturn_t fg_soc_delta(int irq, void *data)
++{
++	power_supply_changed(data);
++	return IRQ_HANDLED;
++}
++
++static int fg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
++	struct pmi8994_fg *fg;
++	unsigned int base, subtype;
++	int irq, rc, i;
++	static const struct {
++		u16 addr;
++		u8 subtype;
++	} blocks[] = {
++		{ FG_SOC_BASE, FG_SUBTYPE_SOC },
++		{ FG_BATT_BASE, FG_SUBTYPE_BATT },
++		{ FG_MEMIF_BASE, FG_SUBTYPE_MEMIF },
++	};
++
++	if (of_property_read_u32(dev->of_node, "reg", &base) || base != FG_SOC_BASE)
++		return -EINVAL;
++	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++	mutex_init(&fg->lock);
++	fg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!fg->regmap)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(blocks); i++) {
++		rc = regmap_read(fg->regmap, blocks[i].addr + REG_PERPH_SUBTYPE,
++				 &subtype);
++		if (rc || subtype != blocks[i].subtype)
++			return dev_err_probe(dev, rc ?: -ENODEV,
++					     "unexpected FG block at %#x\n", blocks[i].addr);
++	}
++
++	irq = platform_get_irq_byname(pdev, "soc-delta");
++	if (irq < 0)
++		return irq;
++	cfg.drv_data = fg;
++	fg->psy = devm_power_supply_register(dev, &fg_desc, &cfg);
++	if (IS_ERR(fg->psy))
++		return dev_err_probe(dev, PTR_ERR(fg->psy), "battery registration failed\n");
++
++	rc = devm_request_threaded_irq(dev, irq, NULL, fg_soc_delta, IRQF_ONESHOT,
++				       "soc-delta", fg->psy);
++	if (rc)
++		return dev_err_probe(dev, rc, "soc-delta IRQ failed\n");
++	dev_info(dev, "PMI8994 fuel gauge, retaining firmware profile\n");
++	return 0;
++}
++
++static const struct of_device_id fg_of_match[] = {
++	{ .compatible = "qcom,pmi8994-fg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fg_of_match);
++
++static struct platform_driver fg_driver = {
++	.driver = {
++		.name = "qcom-pmi8994-fg",
++		.of_match_table = fg_of_match,
++	},
++	.probe = fg_probe,
++};
++module_platform_driver(fg_driver);
++
++#endif /* CONFIG_BATTERY_QCOM_PMI8994_FG */
++
+ MODULE_LICENSE("GPL v2");

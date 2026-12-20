@@ -1,0 +1,604 @@
+From: Cheip OS angler port
+Subject: [PATCH] power: supply: add PMI8994 SMBCHG for peripheral-only USB
+
+What: add a restricted port of the Oudjana/Tafalla driver. Use the
+gauge's simple-battery settings, check register writes and enable charge
+only after checking pack presence, temperature, health and voltage.
+Use hardware JEITA, timers, analog termination and 200 mV recharge.
+Why: angler has a fixed peripheral gadget. Use source-detect at probe
+and on IRQ, with periodic checks. No role changes, USB data-line rerun,
+OTG, HVDCP, parallel charger, extcon dependency or writable limits.
+Keep SDP/unknown in 500 mA mode, permit the board ceiling on CDP/DCP.
+There is no USB enumeration/current negotiation with the host here.
+
+Adapted from drivers/power/supply/qcom-smbchg.[ch] at
+Link: https://github.com/msm8994-mainline/linux/commit/e430d991703e45c57cecaa45f83c0fefd82b7b3b
+Check command polarity, JEITA, safety timer and non-linear termination
+codes against drivers/power/qpnp-smbcharger.c at
+Link: https://github.com/LineageOS/android_kernel_huawei_angler/commit/e8c57cdbe230b5afe8b444a0258864091c0335d1
+
+How tested: built Linux 6.16 arm64 with LLVM in Alpine 3.22 using the
+pmOS msm8994 config and build.sh. Charge current and thermal protection
+still need hardware validation. Keep the session limit in place.
+---
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -706,6 +706,15 @@
+ 	  Report charge, voltage, current and temperature without replacing
+ 	  the battery profile. The driver shares a compilation unit with SMBB.
+ 	  Enable this for the built-in PMI8994 charger on Huawei angler.
++
++config CHARGER_QCOM_SMBCHG
++	bool "Qualcomm PMI8994 USB battery charger"
++	depends on BATTERY_QCOM_PMI8994_FG
++	help
++	  Enable peripheral-only USB charging with the PMI8994 fuel gauge.
++	  Requires a simple-battery with explicit charge limits. This driver
++	  supports USB 2.0 device mode with no external cable detector and
++	  does not provide VBUS boost or host mode.
+ 
+ config BATTERY_PM8916_BMS_VM
+ 	tristate "Qualcomm PM8916 BMS-VM support"
+--- a/drivers/power/supply/qcom_smbb.c
++++ b/drivers/power/supply/qcom_smbb.c
+@@ -1338,4 +1338,560 @@
+ 
+ #endif /* CONFIG_BATTERY_QCOM_PMI8994_FG */
+ 
++#ifdef CONFIG_CHARGER_QCOM_SMBCHG
++/*
++ * Qualcomm PMIC switch-mode battery charger, PMI8994 peripheral-only port.
++ * Copyright (c) 2021 Yassine Oudjana <y.oudjana@protonmail.com>
++ * Copyright (c) 2021 Alejandro Tafalla <atafalla@dnyon.com>
++ */
++
++#define SMBCHG_CHGR_STS				0x00e
++#define SMBCHG_CHGR_RT_STS			0x010
++#define SMBCHG_CHGR_FCC_CFG			0x0f2
++#define SMBCHG_CHGR_FV_CFG			0x0f4
++#define SMBCHG_CHGR_TCC_CFG			0x0f9
++#define SMBCHG_CHGR_CCMP_CFG			0x0fa
++#define SMBCHG_CHGR_CHGR_CFG1			0x0fb
++#define SMBCHG_CHGR_CHGR_CFG2			0x0fc
++#define SMBCHG_CHGR_SFT_CFG			0x0fd
++#define SMBCHG_CHGR_CFG				0x0ff
++#define SMBCHG_BAT_IF_BAT_PRES_STS		0x208
++#define SMBCHG_BAT_IF_RT_STS			0x210
++#define SMBCHG_BAT_IF_CMD_CHG			0x242
++#define SMBCHG_USB_CHGPTH_RT_STS		0x310
++#define SMBCHG_USB_CHGPTH_CMD_IL		0x340
++#define SMBCHG_USB_CHGPTH_IL_CFG		0x3f2
++#define SMBCHG_USB_CHGPTH_AICL_CFG		0x3f3
++#define SMBCHG_USB_CHGPTH_CFG			0x3f4
++#define SMBCHG_USB_CHGPTH_APSD_CFG		0x3f5
++#define SMBCHG_MISC_IDEV_STS			0x608
++#define CHG_TYPE_MASK			GENMASK(2, 1)
++#define CHG_HOLD_OFF_BIT		BIT(3)
++#define FCC_MASK			GENMASK(4, 0)
++#define BAT_TCC_REACHED_BIT		BIT(7)
++#define FV_MASK				GENMASK(5, 0)
++#define CHG_ITERM_MASK			GENMASK(2, 0)
++#define RECHG_THRESHOLD_SRC_BIT		BIT(1)
++#define TERM_I_SRC_BIT			BIT(2)
++#define AUTO_RECHG_BIT			BIT(2)
++#define I_TERM_BIT			BIT(3)
++#define P2F_CHG_TRAN_BIT		BIT(5)
++#define CHG_EN_COMMAND_BIT		BIT(6)
++#define CHG_EN_SRC_BIT			BIT(7)
++#define RCHG_LVL_BIT			BIT(0)
++#define CHG_EN_BIT			BIT(1)
++#define HOT_BAT_HARD_BIT		BIT(0)
++#define HOT_BAT_SOFT_BIT		BIT(1)
++#define COLD_BAT_HARD_BIT		BIT(2)
++#define COLD_BAT_SOFT_BIT		BIT(3)
++#define BAT_OV_BIT			BIT(4)
++#define BAT_MISSING_BIT			BIT(6)
++#define BAT_TERM_MISSING_BIT		BIT(7)
++#define USB51AC_CTRL			BIT(1)
++#define USB51_COMMAND_POL		BIT(2)
++#define CFG_USB3P0_SEL_BIT		BIT(7)
++#define USBIN_OV_BIT			BIT(1)
++#define USBIN_SRC_DET_BIT		BIT(2)
++#define USBIN_MODE_HC_BIT		BIT(0)
++#define USB51_MODE_BIT			BIT(1)
++#define ICL_OVERRIDE_BIT		BIT(2)
++#define USBIN_SUSPEND_BIT		BIT(4)
++#define USBIN_INPUT_MASK		GENMASK(4, 0)
++#define USB_CHGPTH_AICL_EN		BIT(2)
++#define USB_CHGPTH_APSD_EN		BIT(0)
++#define RCHG_THRESH_200MV		BIT(0)
++#define USB_TYPE_SDP_BIT		BIT(4)
++#define USB_TYPE_DCP_BIT		BIT(6)
++#define USB_TYPE_CDP_BIT		BIT(7)
++#define SMBCHG_SEC_ACCESS	0xd0
++#define SMBCHG_SEC_UNLOCK	0xa5
++#define HVDCP_EN_BIT			BIT(3)
++
++static const int smbchg_ilim_table_pmi8994[] = {
++	300000,
++	400000,
++	450000,
++	475000,
++	500000,
++	550000,
++	600000,
++	650000,
++	700000,
++	900000,
++	950000,
++	1000000,
++	1100000,
++	1200000,
++	1400000,
++	1450000,
++	1500000,
++	1600000,
++	1800000,
++	1850000,
++	1880000,
++	1910000,
++	1930000,
++	1950000,
++	1970000,
++	2000000,
++	2050000,
++	2100000,
++	2300000,
++	2400000,
++	2500000,
++	3000000
++};
++
++static int smbchg_current_index(int ua)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(smbchg_ilim_table_pmi8994); i++)
++		if (ua == smbchg_ilim_table_pmi8994[i])
++			return i;
++	return -EINVAL;
++}
++
++struct smbchg_chip {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *usb_psy;
++	struct power_supply *battery;
++	struct delayed_work work;
++	u32 base;
++	int fcc, fv, icl;
++	bool enabled;
++};
++
++/* Probe is the only protected-register writer. Verify every setting before
++ * permitting charge. A successful bus transaction need not mean the write
++ * was accepted by the peripheral.
++ */
++static int smbchg_update(struct smbchg_chip *chip, u16 offset, u8 mask, u8 val)
++{
++	unsigned int reg, addr = chip->base + offset;
++	int ret;
++
++	ret = regmap_read(chip->regmap, addr, &reg);
++	if (ret || (reg & mask) == (val & mask))
++		return ret;
++	if ((offset & 0xff) >= 0xf0) {
++		ret = regmap_write(chip->regmap, (addr & 0xff00) + SMBCHG_SEC_ACCESS,
++				   SMBCHG_SEC_UNLOCK);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_write(chip->regmap, addr, (reg & ~mask) | (val & mask));
++	if (!ret)
++		ret = regmap_read(chip->regmap, addr, &reg);
++	if (!ret && (reg & mask) != (val & mask))
++		ret = -EIO;
++	if (ret)
++		dev_err_ratelimited(chip->dev, "failed to set register %#x: %d\n",
++				    addr, ret);
++	return ret;
++}
++
++static int smbchg_charging_enable(struct smbchg_chip *chip, bool enable)
++{
++	int ret;
++
++	ret = smbchg_update(chip, SMBCHG_BAT_IF_CMD_CHG, CHG_EN_BIT,
++			    enable ? 0 : CHG_EN_BIT);
++	if (!ret)
++		chip->enabled = enable;
++	return ret;
++}
++
++static int smbchg_online(struct smbchg_chip *chip)
++{
++	unsigned int reg;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_RT_STS, &reg);
++	if (ret)
++		return ret;
++	return (reg & USBIN_SRC_DET_BIT) && !(reg & USBIN_OV_BIT);
++}
++
++static int smbchg_usb_get_type(struct smbchg_chip *chip)
++{
++	unsigned int reg;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_MISC_IDEV_STS, &reg);
++	if (ret)
++		return ret;
++
++	switch (reg & GENMASK(7, 4)) {
++	case USB_TYPE_SDP_BIT:
++		return POWER_SUPPLY_USB_TYPE_SDP;
++	case USB_TYPE_DCP_BIT:
++		return POWER_SUPPLY_USB_TYPE_DCP;
++	case USB_TYPE_CDP_BIT:
++		return POWER_SUPPLY_USB_TYPE_CDP;
++	default:
++		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	}
++}
++
++static int smbchg_get_health(struct smbchg_chip *chip)
++{
++	unsigned int value;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_RT_STS, &value);
++	if (ret)
++		return ret;
++	if (value & (BAT_MISSING_BIT | BAT_TERM_MISSING_BIT))
++		return POWER_SUPPLY_HEALTH_NO_BATTERY;
++	if (value & BAT_OV_BIT)
++		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	if (value & HOT_BAT_HARD_BIT)
++		return POWER_SUPPLY_HEALTH_OVERHEAT;
++	if (value & COLD_BAT_HARD_BIT)
++		return POWER_SUPPLY_HEALTH_COLD;
++	if (value & HOT_BAT_SOFT_BIT)
++		return POWER_SUPPLY_HEALTH_WARM;
++	if (value & COLD_BAT_SOFT_BIT)
++		return POWER_SUPPLY_HEALTH_COOL;
++	return POWER_SUPPLY_HEALTH_GOOD;
++}
++
++static int smbchg_get_status(struct smbchg_chip *chip)
++{
++	unsigned int value;
++	int ret;
++
++	ret = smbchg_online(chip);
++	if (ret <= 0)
++		return ret ?: POWER_SUPPLY_STATUS_DISCHARGING;
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_CHGR_RT_STS, &value);
++	if (ret)
++		return ret;
++	if (value & BAT_TCC_REACHED_BIT)
++		return POWER_SUPPLY_STATUS_FULL;
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_CHGR_STS, &value);
++	if (ret)
++		return ret;
++	if ((value & CHG_HOLD_OFF_BIT) || !(value & CHG_TYPE_MASK))
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	return POWER_SUPPLY_STATUS_CHARGING;
++}
++
++static bool smbchg_hc_port(int type)
++{
++	return type == POWER_SUPPLY_USB_TYPE_DCP || type == POWER_SUPPLY_USB_TYPE_CDP;
++}
++
++static int smbchg_get_property(struct power_supply *psy, enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
++	unsigned int cmd;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = smbchg_online(chip);
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		ret = smbchg_get_health(chip);
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = smbchg_get_status(chip);
++		break;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		ret = smbchg_online(chip);
++		if (ret > 0)
++			ret = smbchg_usb_get_type(chip);
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
++				  &cmd);
++		if (ret)
++			return ret;
++		ret = cmd & USBIN_MODE_HC_BIT ? chip->icl : 500000;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = chip->fcc;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = chip->fv;
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (ret < 0)
++		return ret;
++	val->intval = ret;
++	return 0;
++}
++
++static const enum power_supply_property smbchg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++};
++
++static const struct power_supply_desc smbchg_usb_psy_desc = {
++	.name = "qcom-smbchg-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP),
++	.properties = smbchg_props,
++	.num_properties = ARRAY_SIZE(smbchg_props),
++	.get_property = smbchg_get_property,
++};
++
++static char *smbchg_supplied_to[] = { "battery" };
++
++static int smbchg_init(struct smbchg_chip *chip)
++{
++	struct power_supply_battery_info *info = chip->battery->battery_info;
++	u32 limit;
++	int ret, i, fcc, icl;
++	struct {
++		u16 offset;
++		u8 mask;
++		u8 val;
++	} settings[] = {
++		/* Command control, automatic precharge, termination and recharge. */
++		{ SMBCHG_CHGR_CHGR_CFG2, CHG_EN_SRC_BIT | CHG_EN_COMMAND_BIT |
++		  P2F_CHG_TRAN_BIT | I_TERM_BIT | AUTO_RECHG_BIT, CHG_EN_COMMAND_BIT },
++		/* Use analog termination and recharge independent of FG profile. */
++		{ SMBCHG_CHGR_CHGR_CFG1, TERM_I_SRC_BIT | RECHG_THRESHOLD_SRC_BIT, 0 },
++		{ SMBCHG_CHGR_CFG, RCHG_LVL_BIT, RCHG_THRESH_200MV },
++		{ SMBCHG_CHGR_TCC_CFG, CHG_ITERM_MASK, 0x02 }, /* 100 mA */
++		{ SMBCHG_CHGR_CCMP_CFG, BIT(5), 0 }, /* JEITA hard limits */
++		{ SMBCHG_CHGR_SFT_CFG, GENMASK(5, 4), 0 }, /* both safety timers */
++		{ SMBCHG_USB_CHGPTH_CFG, CFG_USB3P0_SEL_BIT | USB51_COMMAND_POL |
++		  USB51AC_CTRL | HVDCP_EN_BIT, 0 },
++		{ SMBCHG_USB_CHGPTH_AICL_CFG, USB_CHGPTH_AICL_EN, USB_CHGPTH_AICL_EN },
++		{ SMBCHG_USB_CHGPTH_APSD_CFG, USB_CHGPTH_APSD_EN, USB_CHGPTH_APSD_EN },
++	};
++
++	if (!info || info->charge_term_current_ua != 100000 ||
++	    of_property_read_u32(chip->dev->of_node, "input-current-limit-microamp",
++				 &limit))
++		return -EINVAL;
++	chip->fv = info->constant_charge_voltage_max_uv;
++	chip->fcc = info->constant_charge_current_max_ua;
++	chip->icl = limit;
++	if (chip->fv < 3600000 || chip->fv > 4200000 ||
++	    chip->fv > info->voltage_max_design_uv || chip->fv % 20000 ||
++	    chip->fcc > 1500000 || limit < 500000 || limit > 1500000)
++		return -EINVAL;
++	fcc = smbchg_current_index(chip->fcc);
++	icl = smbchg_current_index(limit);
++	if (fcc < 0 || icl < 0)
++		return -EINVAL;
++
++	ret = smbchg_charging_enable(chip, false);
++	if (ret)
++		return ret;
++	ret = smbchg_update(chip, SMBCHG_CHGR_FCC_CFG, FCC_MASK, fcc);
++	if (ret)
++		return ret;
++	/* Below 4.34 V the float table starts at index 5 in 20 mV steps. */
++	ret = smbchg_update(chip, SMBCHG_CHGR_FV_CFG, FV_MASK,
++			    5 + (chip->fv - 3600000) / 20000);
++	if (ret)
++		return ret;
++	ret = smbchg_update(chip, SMBCHG_USB_CHGPTH_IL_CFG, USBIN_INPUT_MASK, icl);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(settings); i++) {
++		ret = smbchg_update(chip, settings[i].offset, settings[i].mask,
++				    settings[i].val);
++		if (ret)
++			return ret;
++	}
++
++	/* Start in USB 2.0 limited mode, never override APSD or force D+/D-. */
++	return smbchg_update(chip, SMBCHG_USB_CHGPTH_CMD_IL,
++			      USBIN_SUSPEND_BIT | ICL_OVERRIDE_BIT |
++			      USBIN_MODE_HC_BIT | USB51_MODE_BIT, USB51_MODE_BIT);
++}
++
++static int smbchg_check_battery(struct smbchg_chip *chip)
++{
++	union power_supply_propval temp, uv;
++	unsigned int present;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_BAT_PRES_STS,
++			  &present);
++	if (ret)
++		return ret;
++	if (!(present & BIT(7)))
++		return -ENODEV;
++	ret = smbchg_get_health(chip);
++	if (ret != POWER_SUPPLY_HEALTH_GOOD)
++		return ret < 0 ? ret : -EPERM;
++	ret = power_supply_get_property(chip->battery, POWER_SUPPLY_PROP_TEMP, &temp);
++	if (ret)
++		return ret;
++	ret = power_supply_get_property(chip->battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv);
++	if (ret)
++		return ret;
++
++	/* Restrict operation to the stock cool-to-warm interval. Leave
++	 * deeply discharged packs to the boot firmware for recovery.
++	 */
++	if (temp.intval < 100 || temp.intval >= 450 || uv.intval < 3200000 ||
++	    uv.intval > chip->fv + 50000)
++		return -ERANGE;
++	return 0;
++}
++
++static void smbchg_work(struct work_struct *work)
++{
++	struct smbchg_chip *chip = container_of(to_delayed_work(work),
++						 struct smbchg_chip, work);
++	int online = smbchg_online(chip);
++	int type = online > 0 ? smbchg_usb_get_type(chip) : POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	bool was_enabled = chip->enabled;
++	int ret, check;
++
++	/* Keep the SDP limit for an ambiguous or absent port. No APSD rerun,
++	 * gadget disconnect or extcon/role-switch dependency.
++	 */
++	ret = smbchg_update(chip, SMBCHG_USB_CHGPTH_CMD_IL,
++			    USBIN_MODE_HC_BIT | USB51_MODE_BIT,
++			    smbchg_hc_port(type) ? USBIN_MODE_HC_BIT : USB51_MODE_BIT);
++	check = ret ?: (online < 0 ? online : 0);
++	if (!check && online)
++		check = smbchg_check_battery(chip);
++	ret = smbchg_charging_enable(chip, online > 0 && !check);
++	if (ret || check)
++		dev_warn_ratelimited(chip->dev, "charge guard: check=%d command=%d\n",
++				     check, ret);
++	if (was_enabled != chip->enabled)
++		dev_info(chip->dev, "charging %s\n", chip->enabled ? "enabled" : "disabled");
++	power_supply_changed(chip->usb_psy);
++	schedule_delayed_work(&chip->work, 10 * HZ);
++}
++
++static irqreturn_t smbchg_irq(int irq, void *data)
++{
++	struct smbchg_chip *chip = data;
++
++	mod_delayed_work(system_wq, &chip->work, 0);
++	return IRQ_HANDLED;
++}
++
++static void smbchg_stop(void *data)
++{
++	struct smbchg_chip *chip = data;
++
++	disable_delayed_work_sync(&chip->work);
++	smbchg_charging_enable(chip, false);
++}
++
++static void smbchg_shutdown(struct platform_device *pdev)
++{
++	smbchg_stop(platform_get_drvdata(pdev));
++}
++
++static int smbchg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {
++		.fwnode = dev_fwnode(dev),
++		.supplied_to = smbchg_supplied_to,
++		.num_supplicants = ARRAY_SIZE(smbchg_supplied_to),
++	};
++	static const struct {
++		u16 offset;
++		u8 subtype;
++	} blocks[] = {
++		{ 0x000, 0x01 }, { 0x200, 0x03 }, { 0x300, 0x04 }, { 0x600, 0x07 },
++	};
++	static const char * const irqs[] = {
++		"usbin-src-det", "usbin-ov", "batt-hot", "batt-warm",
++		"batt-cold", "batt-cool", "batt-ov", "batt-missing",
++		"chg-tcc-thr", "chg-error",
++	};
++	struct smbchg_chip *chip;
++	unsigned int subtype;
++	int ret, irq, i;
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++	chip->dev = dev;
++	chip->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!chip->regmap)
++		return -ENODEV;
++	if (of_property_read_u32(dev->of_node, "reg", &chip->base) ||
++	    chip->base != 0x1000)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(blocks); i++) {
++		ret = regmap_read(chip->regmap, chip->base + blocks[i].offset +
++				  REG_PERPH_SUBTYPE, &subtype);
++		if (ret || subtype != blocks[i].subtype)
++			return dev_err_probe(dev, ret ?: -ENODEV,
++					     "unexpected SMBCHG block at %#x\n",
++					     chip->base + blocks[i].offset);
++	}
++
++	chip->battery = devm_power_supply_get_by_phandle(dev, "qcom,fuel-gauge");
++	if (IS_ERR_OR_NULL(chip->battery))
++		return dev_err_probe(dev, chip->battery ? PTR_ERR(chip->battery) :
++				     -EPROBE_DEFER, "waiting for fuel gauge\n");
++
++	ret = smbchg_init(chip);
++	if (ret)
++		return dev_err_probe(dev, ret, "SMBCHG setup failed\n");
++	cfg.drv_data = chip;
++	chip->usb_psy = devm_power_supply_register(dev, &smbchg_usb_psy_desc, &cfg);
++	if (IS_ERR(chip->usb_psy))
++		return dev_err_probe(dev, PTR_ERR(chip->usb_psy), "USB registration failed\n");
++
++	platform_set_drvdata(pdev, chip);
++	INIT_DELAYED_WORK(&chip->work, smbchg_work);
++	ret = devm_add_action_or_reset(dev, smbchg_stop, chip);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(irqs); i++) {
++		irq = platform_get_irq_byname(pdev, irqs[i]);
++		if (irq < 0)
++			return irq;
++		ret = devm_request_threaded_irq(dev, irq, NULL, smbchg_irq,
++						IRQF_ONESHOT, irqs[i], chip);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request %s\n", irqs[i]);
++	}
++
++	dev_info(dev, "PMI8994 SMBCHG: USB 500/%d mA, FCC %d mA, float %d mV\n",
++		 chip->icl / 1000, chip->fcc / 1000, chip->fv / 1000);
++	mod_delayed_work(system_wq, &chip->work, 0);
++	return 0;
++}
++
++static const struct of_device_id smbchg_id_table[] = {
++	{ .compatible = "qcom,pmi8994-smbchg" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, smbchg_id_table);
++
++static struct platform_driver smbchg_driver = {
++	.probe = smbchg_probe,
++	.shutdown = smbchg_shutdown,
++	.driver = {
++		.name = "qcom-smbchg",
++		.of_match_table = smbchg_id_table,
++	},
++};
++module_platform_driver(smbchg_driver);
++#endif /* CONFIG_CHARGER_QCOM_SMBCHG */
++
+ MODULE_LICENSE("GPL v2");
