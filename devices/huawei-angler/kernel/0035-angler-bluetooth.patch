@@ -1,0 +1,52 @@
+Subject: [PATCH] arm64: dts: angler: connect BCM4358 to BLSP2 UART2
+
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -470,5 +470,47 @@
+ 		reset-names = "pipe";
+ 		vdda-phy-supply = <&pm8994_l28>;
+ 		vdda-pll-supply = <&pm8994_l12>;
+ 	};
+ };
++
++#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
++
++&pm8994_gpios {
++	bt_en_default: bt-en-state {
++		pins = "gpio19";
++		function = PMIC_GPIO_FUNC_NORMAL;
++		power-source = <PM8994_GPIO_S4>;
++		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
++		bias-pull-down;
++		output-low;
++	};
++};
++
++&tlmm {
++	bt_wake_default: bt-wake-state {
++		pins = "gpio8", "gpio9";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
++
++&blsp2_uart2 {
++	/* The remotely managed BAM isn't available on Angler. */
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
++	uart-has-rtscts;
++	status = "okay";
++
++	bluetooth {
++		compatible = "brcm,bcm4358-bt";
++		pinctrl-names = "default";
++		pinctrl-0 = <&bt_en_default &bt_wake_default>;
++		shutdown-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
++		device-wakeup-gpios = <&tlmm 8 GPIO_ACTIVE_LOW>;
++		interrupts-extended = <&tlmm 9 IRQ_TYPE_EDGE_FALLING>;
++		interrupt-names = "host-wakeup";
++		vddio-supply = <&pm8994_s4>;
++		max-speed = <115200>;
++	};
++};
