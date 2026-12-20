@@ -1,0 +1,181 @@
+Subject: [PATCH] input: add direct-play FF_RUMBLE for the Angler PMI8994 LRA
+
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -190,6 +190,12 @@
+ 
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pm8941-pwrkey.
++
++config INPUT_ANGLER_HAPTICS
++	tristate "Huawei Angler PMI8994 vibrator"
++	depends on MFD_SPMI_PMIC
++	select INPUT_FF_MEMLESS
++
+ 
+ config INPUT_PM8XXX_VIBRATOR
+ 	tristate "Qualcomm PM8XXX vibrator support"
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -63,6 +63,7 @@
+ obj-$(CONFIG_INPUT_PCF8574)		+= pcf8574_keypad.o
+ obj-$(CONFIG_INPUT_PCSPKR)		+= pcspkr.o
+ obj-$(CONFIG_INPUT_PM8941_PWRKEY)	+= pm8941-pwrkey.o
++obj-$(CONFIG_INPUT_ANGLER_HAPTICS)	+= angler-haptics.o
+ obj-$(CONFIG_INPUT_PM8XXX_VIBRATOR)	+= pm8xxx-vibrator.o
+ obj-$(CONFIG_INPUT_PMIC8XXX_PWRKEY)	+= pmic8xxx-pwrkey.o
+ obj-$(CONFIG_INPUT_POWERMATE)		+= powermate.o
+--- /dev/null
++++ b/drivers/input/misc/angler-haptics.c
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Nexus 6P PMI8994 LRA, direct play at the VN2 board's fixed frequency. */
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define HAP_ENABLE 0x46
++#define HAP_PLAY   0x70
++
++struct angler_hap {
++	struct regmap *map;
++	u32 base;
++	struct work_struct update;
++	struct delayed_work timeout;
++	bool active;
++};
++
++static void angler_stop(struct angler_hap *hap)
++{
++	regmap_update_bits(hap->map, hap->base + HAP_PLAY, BIT(7), 0);
++	regmap_update_bits(hap->map, hap->base + HAP_ENABLE, BIT(7), 0);
++}
++
++static void angler_timeout(struct work_struct *work)
++{
++	struct angler_hap *hap = container_of(to_delayed_work(work),
++					     struct angler_hap, timeout);
++
++	angler_stop(hap);
++}
++
++static void angler_update(struct work_struct *work)
++{
++	struct angler_hap *hap = container_of(work, struct angler_hap, update);
++
++	cancel_delayed_work_sync(&hap->timeout);
++	if (!READ_ONCE(hap->active) ||
++	    regmap_update_bits(hap->map, hap->base + HAP_ENABLE, BIT(7), BIT(7)) ||
++	    regmap_update_bits(hap->map, hap->base + HAP_PLAY, BIT(7), BIT(7))) {
++		angler_stop(hap);
++		return;
++	}
++	/* Bound even indefinite effects. Cheip uses short notification pulses. */
++	schedule_delayed_work(&hap->timeout, msecs_to_jiffies(1500));
++}
++
++static int angler_play(struct input_dev *input, void *data, struct ff_effect *fx)
++{
++	struct angler_hap *hap = input_get_drvdata(input);
++
++	WRITE_ONCE(hap->active, fx->u.rumble.strong_magnitude ||
++				fx->u.rumble.weak_magnitude);
++	schedule_work(&hap->update);
++	return 0;
++}
++
++static void angler_close(struct input_dev *input)
++{
++	struct angler_hap *hap = input_get_drvdata(input);
++
++	cancel_work_sync(&hap->update);
++	cancel_delayed_work_sync(&hap->timeout);
++	angler_stop(hap);
++}
++
++static int angler_probe(struct platform_device *pdev)
++{
++	static const struct {
++		u8 offset, mask, value;
++	} init[] = {
++		{ HAP_PLAY, BIT(7), 0 },
++		{ HAP_ENABLE, BIT(7), 0 },
++		{ 0x4c, 1, 0 }, /* LRA */
++		{ 0x4d, 1, 0 }, /* sine */
++		{ 0x4e, 0x30, 0 }, /* direct */
++		{ 0x4f, 0x70, 0 }, /* fixed rate */
++		{ 0x51, 0x3e, (1200 / 116) << 1 }, /* VMAX in 116 mV steps */
++		{ 0x52, 1, 1 }, /* 800 mA current limit */
++		{ 0x53, 7, 1 }, /* 8 short-circuit debounce cycles */
++		{ 0x54, 0xff, (4255 / 5) & 0xff }, /* period in 5 us steps */
++		{ 0x55, 0xf, (4255 / 5) >> 8 },
++		{ 0x56, 3, 1 }, /* 505 kHz internal PWM */
++		{ 0x58, 3, 1 },
++		{ 0x5c, 0xff, 0x0f }, /* stock brake pattern 3, 3, 0, 0 */
++		{ 0x48, 1, 1 },
++	};
++	struct device *dev = &pdev->dev;
++	struct angler_hap *hap;
++	struct input_dev *input;
++	int i, ret;
++
++	hap = devm_kzalloc(dev, sizeof(*hap), GFP_KERNEL);
++	input = devm_input_allocate_device(dev);
++	if (!hap || !input)
++		return -ENOMEM;
++	hap->map = dev_get_regmap(dev->parent, NULL);
++	if (!hap->map || device_property_read_u32(dev, "reg", &hap->base))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(init); i++) {
++		ret = regmap_update_bits(hap->map, hap->base + init[i].offset,
++					 init[i].mask, init[i].value);
++		if (ret)
++			return dev_err_probe(dev, ret, "haptics init at %#x\n",
++					     init[i].offset);
++	}
++	INIT_WORK(&hap->update, angler_update);
++	INIT_DELAYED_WORK(&hap->timeout, angler_timeout);
++	input->name = "Angler PMI8994 vibrator";
++	input->close = angler_close;
++	input_set_drvdata(input, hap);
++	input_set_capability(input, EV_FF, FF_RUMBLE);
++	ret = input_ff_create_memless(input, NULL, angler_play);
++	if (ret)
++		return ret;
++	platform_set_drvdata(pdev, input);
++	return input_register_device(input);
++}
++
++static void angler_shutdown(struct platform_device *pdev)
++{
++	angler_close(platform_get_drvdata(pdev));
++}
++
++static int angler_suspend(struct device *dev)
++{
++	angler_close(dev_get_drvdata(dev));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(angler_pm, angler_suspend, NULL);
++
++static const struct of_device_id angler_match[] = {
++	{ .compatible = "huawei,angler-haptics" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, angler_match);
++
++static struct platform_driver angler_driver = {
++	.probe = angler_probe,
++	.shutdown = angler_shutdown,
++	.driver = {
++		.name = "angler-haptics",
++		.of_match_table = angler_match,
++		.pm = pm_sleep_ptr(&angler_pm),
++	},
++};
++module_platform_driver(angler_driver);
++MODULE_LICENSE("GPL");
