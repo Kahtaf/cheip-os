@@ -2,7 +2,7 @@
 # Keep the list explicit so new experimental patches do not enter boot.img.
 everyday_patch() {
 	case "$1" in
-		003[0-5]-*.patch|004[01]-*.patch) return 0 ;;
+		003[0-5]-*.patch|0039-angler-usb-icl.patch|004[01]-*.patch) return 0 ;;
 		*) return 1 ;;
 	esac
 }
