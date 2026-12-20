@@ -1,12 +1,21 @@
 # Angler speaker bring-up on Linux 6.16
 
-The VN2 handset registered ALSA card 0 (Angler) and accepted 24,576
-silent frames through MultiMedia1 and the quaternary MI2S mixer.
-Audible playback has caused watchdog resets. Keep this test out of
-normal boot and leave the gains at zero.
+On VN2, submitting the first PCM buffer without the ADSP shared-heap
+grant caused watchdog resets. The diagnostic build confirmed that the
+stock PIL shared-heap command (service 2, command 11, processor 1, RW)
+allowed a 4096-byte write to complete and advanced the hardware pointer
+by 1024 frames. Audible playback still needs a physical check.
 
-Apply 0050, 0051, 0052, 0053, 0055 and 0058 in order after the
-0001–0016 base. Merge config-0050-audio last. The normal device builder
+The first 512 KiB of audio_mem is a dedicated no-map coherent DMA pool.
+The remaining 7.5 MiB stays reserved. The grant lasts beyond module
+removal. Keep this range reserved and never reuse it for non-audio data.
+Q6ASM checks that the fixed PCM allocation matches the shared range.
+This pool supports one playback ring. Capture will need its own space.
+
+Apply 0050, 0051, 0052, 0053, 0055, 0058 and both 0059-audio patches
+in filename order after the 0001–0016 base. Rebuild the kernel, DTB and
+modules together because the SCM helper is built in. Merge
+config-0050-audio last. The normal device builder
 deliberately skips this experiment. In the prepared kernel tree after
 building Image.gz, build these modules together.
 
@@ -36,7 +45,7 @@ exists. The stock Angler MAX98925 probe reads register 0xff on both
 clients and accepts revisions at least 0x51. The mainline exception
 is limited to 0x8b at addresses 0x31 and 0x34 on Angler.
 
-Compile files/angler-pcm-test.c with tinyalsa-dev and tinyalsa-static
+Compile files/angler-pcm-test.c with linux-headers, tinyalsa-dev and tinyalsa-static
 on aarch64 Alpine using `gcc -Os -static -s angler-pcm-test.c -ltinyalsa -o pcm-test`.
 Run `timeout 15 ./pcm-test` on the handset. The helper sets both gains
 to zero, enables the route, writes silence and disables the route.

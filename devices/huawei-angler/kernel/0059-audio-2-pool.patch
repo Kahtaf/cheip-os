@@ -1,0 +1,127 @@
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -7,6 +7,8 @@
+ #include <linux/err.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <sound/soc.h>
+@@ -361,6 +363,15 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (of_machine_is_compatible("huawei,angler")) {
++		struct resource pool;
++
++		ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &pool);
++		if (ret || substream->dma_buffer.addr != pool.start ||
++		    substream->dma_buffer.bytes != resource_size(&pool))
++			return dev_err_probe(dev, -EINVAL, "PCM outside shared pool\n");
++	}
++
+ 	prtd = kzalloc(sizeof(struct q6asm_dai_rtd), GFP_KERNEL);
+ 	if (prtd == NULL)
+ 		return -ENOMEM;
+@@ -1279,6 +1290,48 @@
+ 	return 0;
+ }
+ 
++static void angler_release_pool(void *dev)
++{
++	of_reserved_mem_device_release(dev);
++}
++
++static int angler_init_pool(struct device *dev)
++{
++	struct device_node *np;
++	struct resource pool;
++	bool valid;
++	int ret;
++
++	/* Never allow the ADSP to read a normal system allocation on Angler. */
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!np)
++		return dev_err_probe(dev, -EINVAL, "missing audio pool\n");
++	valid = of_device_is_compatible(np, "shared-dma-pool") &&
++	      of_property_read_bool(np, "no-map") &&
++	      !of_property_read_bool(np, "reusable");
++	of_node_put(np);
++	if (!valid)
++		return dev_err_probe(dev, -EINVAL, "invalid audio pool\n");
++
++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &pool);
++	if (ret)
++		return dev_err_probe(dev, ret, "audio pool lookup failed\n");
++	if (resource_size(&pool) != q6asm_dai_hardware_playback.buffer_bytes_max)
++		return dev_err_probe(dev, -EINVAL, "expected one fixed playback ring\n");
++
++	ret = of_reserved_mem_device_init(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "audio DMA pool unavailable\n");
++	ret = devm_add_action_or_reset(dev, angler_release_pool, dev);
++	if (ret)
++		return ret;
++
++	ret = qcom_scm_share_audio_heap(pool.start, resource_size(&pool));
++	if (ret)
++		return dev_err_probe(dev, ret, "ADSP audio heap grant failed\n");
++	return 0;
++}
++
+ static int q6asm_dai_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1296,6 +1349,14 @@
+ 		pdata->sid = -1;
+ 	else
+ 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
++
++	if (of_machine_is_compatible("huawei,angler")) {
++		if (!IS_REACHABLE(CONFIG_QCOM_SCM) || pdata->sid >= 0)
++			return -EINVAL;
++		rc = angler_init_pool(dev);
++		if (rc)
++			return rc;
++	}
+ 
+ 	dev_set_drvdata(dev, pdata);
+ 
+--- a/arch/arm64/boot/dts/qcom/angler-audio.dtsi
++++ b/arch/arm64/boot/dts/qcom/angler-audio.dtsi
+@@ -30,6 +30,7 @@
+ 		compatible = "qcom,q6asm";
+ 		reg = <APR_SVC_ASM>;
+ 		angler_asm: dais {
++			memory-region = <&audio_mem>;
+ 			compatible = "qcom,q6asm-dais";
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+--- a/arch/arm64/boot/dts/qcom/angler-audio.dtsi
++++ b/arch/arm64/boot/dts/qcom/angler-audio.dtsi
+@@ -1,6 +1,23 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
++
++/* Only the first 512 KiB of the original 8 MiB reservation is shared.
++ * Preserve the remaining no-map range across the board port.
++ */
++&audio_mem {
++	compatible = "shared-dma-pool";
++	reg = <0 0xc7000000 0 0x80000>;
++};
++
++/ {
++	reserved-memory {
++		memory@c7080000 {
++			reg = <0 0xc7080000 0 0x780000>;
++			no-map;
++		};
++	};
++};
+ 
+ &{/soc@0/remoteproc@fe200000/smd-edge/apr} {
+ 	#address-cells = <1>;
