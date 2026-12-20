@@ -1,0 +1,136 @@
+From: Cheip OS angler port
+Subject: [PATCH] power: supply: estimate angler capacity when PMI8994 MSOC is zero
+
+The port retains whatever profile and SOC the boot firmware left. A
+consistent zero in both MSOC registers can persist after deep discharge.
+Keep all nonzero gauge readings and propagate read and coherence errors.
+Use a battery-specific OCV table only for zero MSOC on a present pack.
+Terminal voltage approximates OCV at low net current. Expect errors under
+load or charge. Report zero at cutoff and do not rescale to the test float.
+
+Average the two 3450 mAh VN2 profile curves, rounded to 5 mV, replacing
+the low tail with a 3.4 V empty point. See fuel-gauge/curve.py and
+android-msm-angler-3.10-oreo-mr1 drivers/power/qpnp-fg.c
+(populate_system_data and lookup_ocv_for_soc) and arch/arm64/boot/dts/huawei/
+{Sunwoda_ATL,SCUD_SONY}_3450mAh_battery_profile.dtsi.
+
+Log the inherited profile integrity bit and raw SOC at probe for diagnosis.
+Do not program a profile, restart the gauge or change charger settings.
+---
+--- a/drivers/power/supply/qcom_smbb.c
++++ b/drivers/power/supply/qcom_smbb.c
+@@ -1050,6 +1050,7 @@
+ #define FG_SUBTYPE_MEMIF		0x0c
+ 
+ #define SOC_MONOTONIC_SOC		0x09
++#define PROFILE_INTEGRITY_REG		0x53c
+ #define MEM_INTF_CFG			0x40
+ #define MEM_INTF_CTL			0x41
+ #define MEM_INTF_ADDR_LSB		0x42
+@@ -1145,19 +1146,6 @@
+ 	}
+ 
+ 	return -EINVAL;
+-}
+-
+-static int fg_capacity_pct(struct pmi8994_fg *fg)
+-{
+-	int msoc = fg_get_monotonic_soc(fg);
+-
+-	if (msoc < 0)
+-		return msoc;
+-	if (msoc == 0)
+-		return 0;
+-	if (msoc == FULL_SOC_RAW)
+-		return 100;
+-	return DIV_ROUND_CLOSEST((msoc - 1) * 98, FULL_SOC_RAW - 2) + 1;
+ }
+ 
+ static int fg_batt_temp_decidegc(struct pmi8994_fg *fg, int *temp)
+@@ -1182,6 +1170,38 @@
+ 		return rc;
+ 	*uv = div_u64((u64)raw * LSB_16B_NUM, LSB_16B_DEN);
+ 	return 0;
++}
++
++static int fg_capacity_pct(struct power_supply *psy)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++	struct power_supply_battery_info *info = psy->battery_info;
++	int msoc = fg_get_monotonic_soc(fg);
++	unsigned int sts;
++	int rc, uv, pct;
++
++	if (msoc < 0)
++		return msoc;
++	if (msoc == FULL_SOC_RAW)
++		return 100;
++	if (msoc)
++		return DIV_ROUND_CLOSEST((msoc - 1) * 98, FULL_SOC_RAW - 2) + 1;
++
++	if (!info || !info->ocv_table[0])
++		return 0;
++	rc = regmap_read(fg->regmap, FG_BATT_BASE + REG_INT_RT_STS, &sts);
++	if (rc || (sts & BIT(6)))
++		return rc ?: -ENODATA;
++	rc = fg_voltage_uv(fg, &uv);
++	if (rc || uv > info->voltage_max_design_uv)
++		return rc ?: -ENODATA;
++	if (uv <= info->voltage_min_design_uv)
++		return 0;
++
++	/* Terminal voltage is only a proxy for rested OCV at room temperature. */
++	pct = power_supply_batinfo_ocv2cap(info, uv, 25);
++	dev_info_once(&psy->dev, "MSOC zero, voltage estimate %d%% at %d uV\n", pct, uv);
++	return pct;
+ }
+ 
+ static int fg_current_ua(struct pmi8994_fg *fg, int *ua)
+@@ -1230,7 +1250,7 @@
+ 		return rc;
+ 	}
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+-		rc = fg_capacity_pct(fg);
++		rc = fg_capacity_pct(psy);
+ 		if (rc < 0)
+ 			return rc;
+ 		val->intval = rc;
+@@ -1277,6 +1297,7 @@
+ 	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
+ 	struct pmi8994_fg *fg;
+ 	unsigned int base, subtype;
++	u16 integrity;
+ 	int irq, rc, i;
+ 	static const struct {
+ 		u16 addr;
+@@ -1317,7 +1338,10 @@
+ 				       "soc-delta", fg->psy);
+ 	if (rc)
+ 		return dev_err_probe(dev, rc, "soc-delta IRQ failed\n");
+-	dev_info(dev, "PMI8994 fuel gauge, retaining firmware profile\n");
++	rc = fg_read_u16_sram(fg, PROFILE_INTEGRITY_REG, 0, &integrity);
++	dev_info(dev, "PMI8994 fuel gauge, retained profile integrity=%d raw MSOC=%d\n",
++		 rc ? rc : !!(integrity & BIT(0)), fg_get_monotonic_soc(fg));
++
+ 	return 0;
+ }
+ 
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -31,6 +31,16 @@
+ 		voltage-min-design-microvolt = <3400000>;
+ 		voltage-max-design-microvolt = <4400000>;
+ 		charge-term-current-microamp = <100000>;
++		/* Approximate mean VN2 OCV curve with the 3.4 V FG cutoff. */
++		ocv-capacity-celsius = <25>;
++		ocv-capacity-table-0 = <4385000 100>, <4270000 90>,
++				       <4150000 80>, <4040000 70>,
++				       <3940000 60>, <3860000 50>,
++				       <3810000 40>, <3775000 30>,
++				       <3725000 20>, <3700000 15>,
++				       <3675000 10>, <3660000 6>,
++				       <3625000 5>, <3575000 4>,
++				       <3495000 3>, <3400000 0>;
+ 		/* Conservative test limits for both VN2 battery variants. */
+ 		constant-charge-current-max-microamp = <1000000>;
+ 		constant-charge-voltage-max-microvolt = <4200000>;

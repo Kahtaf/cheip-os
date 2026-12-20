@@ -17,7 +17,8 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
 
 Missing: GPU (Adreno 430), Bluetooth, audio, modem, camera, brightness,
-suspend, cpufreq, the A57 cores, the fuel gauge's percentage (not calibrated).
+suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
+estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 
 ## Install
 
