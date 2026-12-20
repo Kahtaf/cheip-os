@@ -1,0 +1,36 @@
+Subject: [PATCH] arm64: dts: angler: route PMI8994 LPG outputs to the RGB indicator
+
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -339,6 +339,31 @@
+ 	};
+ };
+ 
++#include <dt-bindings/leds/common.h>
++
++&pmi8994_lpg {
++	qcom,power-source = <1>; /* VPH_PWR */
++	status = "okay";
++
++	led@1 {
++		reg = <1>;
++		color = <LED_COLOR_ID_BLUE>;
++		function = LED_FUNCTION_INDICATOR;
++	};
++
++	led@2 {
++		reg = <2>;
++		color = <LED_COLOR_ID_GREEN>;
++		function = LED_FUNCTION_INDICATOR;
++	};
++
++	led@3 {
++		reg = <3>;
++		color = <LED_COLOR_ID_RED>;
++		function = LED_FUNCTION_INDICATOR;
++	};
++};
++
+ /*
+  * Downstream USB and RC1 share the LN_BB output. Give DWC3 its own vote
+  * so RC1 error unwinding cannot switch off the UTMI reference.
