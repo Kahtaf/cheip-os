@@ -1,0 +1,55 @@
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-sensors.dts
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "msm8994-huawei-angler-camera.dts"
++
++&rpm_requests {
++	regulators-0 {
++		angler_sensor_vdd: l18 {
++			regulator-min-microvolt = <2850000>;
++			regulator-max-microvolt = <2850000>;
++		};
++
++		angler_sensor_vio: lvs2 {};
++	};
++};
++
++&tlmm {
++	angler_spi5: angler-spi5-state {
++		pins = "gpio21", "gpio22", "gpio24";
++		function = "blsp_spi5";
++		drive-strength = <6>;
++		bias-disable;
++	};
++};
++
++&soc {
++	spi@f9927000 {
++		compatible = "qcom,spi-qup-v2.2.1";
++		reg = <0xf9927000 0x500>;
++		interrupts = <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&gcc GCC_BLSP1_QUP5_SPI_APPS_CLK>,
++			 <&gcc GCC_BLSP1_AHB_CLK>;
++		clock-names = "core", "iface";
++		pinctrl-names = "default";
++		pinctrl-0 = <&angler_spi5>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		sensorhub@0 {
++			compatible = "huawei,angler-nanohub";
++			reg = <0>;
++			/* Stock nanohub_spi_open overrides DT to mode 0. */
++			spi-max-frequency = <9600000>;
++			/* Hold CS across request, ACK and reply. */
++			select-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
++			wake-gpios = <&tlmm 39 GPIO_ACTIVE_LOW>;
++			ready-gpios = <&tlmm 41 GPIO_ACTIVE_LOW>;
++			reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
++			boot-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
++			vdd-supply = <&angler_sensor_vdd>;
++			vio-supply = <&angler_sensor_vio>;
++		};
++	};
++};
