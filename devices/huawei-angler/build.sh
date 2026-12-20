@@ -37,11 +37,12 @@ rm -rf linux-$KVER
 [ -f linux-$KVER.tar.gz ] || wget -q https://git.kernel.org/torvalds/t/linux-$KVER.tar.gz
 tar xzf linux-$KVER.tar.gz
 cd linux-$KVER
+. "$HERE/kernel/everyday.sh"
 for p in "$HERE"/kernel/*.patch; do
 	case $(basename "$p") in
 		000[1-9]-*|001[0-6]-*) ;;
 		001[789]-*|002[0123]-*) [ "$gpu" = 1 ] || continue ;;
-		*) [ "$GPU_UI" = 1 ] && continue ;;
+		*) [ "$GPU_TEST" = 0 ] && everyday_patch "$(basename "$p")" || continue ;;
 	esac
 	echo "applying $(basename "$p")"
 	patch -p1 -s < "$p"
@@ -52,9 +53,14 @@ if [ "$gpu" = 1 ]; then
 	set -- "$@" "$HERE/gpu/config"
 	[ "$GPU_UI" = 0 ] || set -- "$@" "$HERE/gpu/ui-config"
 fi
-./scripts/kconfig/merge_config.sh -m .config "$@" >/dev/null
+if [ "$GPU_TEST" = 1 ]; then
+	./scripts/kconfig/merge_config.sh -m .config "$@" >/dev/null
+else
+	merge_everyday_config "$HERE/kernel" "$@"
+fi
 MK="make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld"
 $MK olddefconfig >/dev/null
+[ "$GPU_TEST" = 1 ] || check_everyday_config "$HERE/kernel"
 if [ "$gpu" = 1 ]; then
 	$MK -j"$(nproc)" Image.gz
 	export OUT W CMDLINE
@@ -63,10 +69,11 @@ if [ "$gpu" = 1 ]; then
 	fi
 	exec sh "$HERE/gpu/package.sh"
 fi
-$MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb
+$MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb qcom/msm8994-huawei-angler-camera.dtb
 # The A53 clock helpers (cpuclk/mx) are built against this exact kernel.
 $MK modules_prepare >/dev/null
 cp vmlinux.symvers Module.symvers
+build_camera_modules
 rm -rf "$W/mx"; cp -r "$HERE/cpuclk/mx" "$W/mx"
 $MK M="$W/mx" modules
 for m in angler_mx angler_s8; do llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT/$m.ko"; done
@@ -77,7 +84,11 @@ for m in angler_mx angler_s8; do llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT
 DTB=arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dtb
 cp arch/arm64/boot/Image.gz "$OUT/Image.gz-dtb"
 for id in 8001 8019 8020 8021 8022 8023 8024 8025 8026; do
-	cp $DTB "$W/v.dtb"
+	if [ "$id" = 8023 ]; then
+		cp arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dtb "$W/v.dtb"
+	else
+		cp "$DTB" "$W/v.dtb"
+	fi
 	fdtput -d "$W/v.dtb" / qcom,pmic-id
 	fdtput -t u "$W/v.dtb" / qcom,board-id $id 0
 	cat "$W/v.dtb" >> "$OUT/Image.gz-dtb"
@@ -90,6 +101,7 @@ cp /bin/busybox.static "$R/bin/busybox"
 # firmware, the board calibration (fetched, SHA-256 pinned) and the signed
 # regulatory database. WIFI_MAC_LOG=<lk2nd log> keeps the handset's own MAC.
 sh "$HERE/files/install-wifi-fw.sh" "$R"
+sh "$HERE/files/install-bt-fw.sh" "$R"
 cp /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s "$R/lib/firmware/"
 install -m755 "$HERE/files/mount-init" "$R/init"
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$W/initramfs.gz"

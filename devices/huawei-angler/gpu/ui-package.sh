@@ -9,20 +9,39 @@ mkdir -p "$R/bin" "$R/ui" "$OUT"
 for option in BRCMFMAC BRCMFMAC_PCIE OVERLAY_FS PM8916_WATCHDOG DRM_SIMPLEDRM; do
 	grep -qx "CONFIG_$option=y" .config
 done
-sh "$D/gpu/stage.sh" "$R/ui"
+. "$D/kernel/everyday.sh"
+check_everyday_config "$D/kernel"
+# The camera tree extends rev-101. Make the GPU tree inherit that same
+# board once, without changing the standalone GPU_TEST device tree.
+dt=arch/arm64/boot/dts/qcom
+sed 's/"msm8994-huawei-angler-rev-101.dts"/"msm8994-huawei-angler-camera.dts"/' \
+	"$dt/msm8994-huawei-angler-gpu.dts" >"$dt/msm8994-huawei-angler-ui.dts"
+sh "$D/gpu/stage.sh" "$R/ui" msm8994-huawei-angler-ui
+dtb=$OUT/angler-gpu-8023.dtb
+test "$(fdtget "$dtb" /soc@0/cci@fda0c000/i2c-bus@1/camera@10 compatible)" = huawei,angler-front-probe
+for compatible in huawei,angler-haptics brcm,bcm4358-bt; do
+	dtc -q -I dtb -O dts "$dtb" | grep -Fq "$compatible"
+done
 MK='make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld'
 $MK -s modules_prepare
 cp vmlinux.symvers Module.symvers
+build_camera_modules
+mkdir "$R/ui/camera"
+for module in i2c-qcom-cci angler-rails angler-front; do
+	cp "$OUT/camera/$module.ko" "$R/ui/camera/"
+done
 rm -rf "$W/mx"
 cp -r "$D/cpuclk/mx" "$W/mx"
 $MK -s M="$W/mx" modules
 for m in angler_mx angler_s8; do
-	llvm-strip --strip-debug "$W/mx/$m.ko" -o "$R/ui/$m.ko"
+	llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT/$m.ko"
+	cp "$OUT/$m.ko" "$R/ui/"
 done
 gcc -Wall -Wextra -Werror -O2 "$D/gpu/gles.c" -o "$R/ui/gles" \
 	$(pkg-config --cflags --libs libdrm gbm egl glesv2)
 cp /bin/busybox.static "$R/bin/busybox"
 sh "$D/files/install-wifi-fw.sh" "$R"
+sh "$D/files/install-bt-fw.sh" "$R"
 cp /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s "$R/lib/firmware/"
 install -m755 "$D/gpu/ui-mount" "$R/init"
 install -m755 "$D/gpu/init" "$R/rescue"

@@ -3,11 +3,12 @@
 set -eu
 D=$(cd "$(dirname "$0")/.." && pwd)
 R=${1:?staging directory}
+target=${2:-msm8994-huawei-angler-gpu}
 mkdir -p "$R/lib/firmware/qcom"
 set -- drivers/gpu/drm/display/drm_display_helper.ko drivers/gpu/drm/drm_exec.ko \
 	drivers/gpu/drm/scheduler/gpu-sched.ko drivers/soc/qcom/mdt_loader.ko \
 	drivers/soc/qcom/msm8994-gpu-power.ko drivers/soc/qcom/ocmem.ko drivers/gpu/drm/msm/msm.ko
-make -s -j"$(nproc)" ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld qcom/msm8994-huawei-angler-gpu.dtb
+make -s -j"$(nproc)" ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld qcom/"$target".dtb
 make -s -j"$(nproc)" ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld "$@"
 for module do
 	echo "$(basename "$module") requires $(modinfo -F depends "$module")"
@@ -26,7 +27,7 @@ for name in a420_pm4.fw a420_pfp.fw LICENSE.qcom NOTICE.txt; do
 done
 (cd "$R/lib/firmware/qcom" && sha256sum -c "$D/gpu/SHA256SUMS")
 dtb=$OUT/angler-gpu-8023.dtb
-cp arch/arm64/boot/dts/qcom/msm8994-huawei-angler-gpu.dtb "$dtb"
+cp arch/arm64/boot/dts/qcom/"$target".dtb "$dtb"
 fdtput -d "$dtb" / qcom,pmic-id
 fdtput -t u "$dtb" / qcom,board-id 8023 0
 gpu=/soc@0/gpu@fdb00000
