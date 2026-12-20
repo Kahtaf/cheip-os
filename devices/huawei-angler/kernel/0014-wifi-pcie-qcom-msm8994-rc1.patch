@@ -1,0 +1,153 @@
+From: Cheip OS angler port
+Subject: [PATCH] PCI: qcom: initialize the MSM8994 second root complex
+
+Reuse the 2.3.2 supply, bulk clock and LTSSM helpers. Set AUX after
+the GDSC is powered and restore RC1 access through SCM before PARF
+access. Use the older write-halt offset and a relative DBI base.
+Limit this path to RC1 because its security device ID is fixed.
+
+Reference: Android MSM 9142a68b659e, drivers/pci/host/pci-msm.c
+---
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -12,6 +12,7 @@
+ #include <linux/crc8.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/interconnect.h>
+ #include <linux/interrupt.h>
+@@ -194,6 +195,7 @@
+ 
+ #define QCOM_PCIE_2_3_2_MAX_SUPPLY		2
+ struct qcom_pcie_resources_2_3_2 {
++	struct reset_control *phy_reset;
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+ 	struct regulator_bulk_data supplies[QCOM_PCIE_2_3_2_MAX_SUPPLY];
+@@ -682,6 +684,96 @@
+ 	return 0;
+ }
+ 
++/* MSM8994 uses PARF LTSSM but the earlier AXI write-halt register. */
++static int qcom_pcie_get_resources_msm8994(struct qcom_pcie *pcie)
++{
++	struct qcom_pcie_resources_2_3_2 *res = &pcie->res.v2_3_2;
++	struct device *dev = pcie->pci->dev;
++	int i, ret;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	res->phy_reset = devm_reset_control_get_exclusive(dev, "phy");
++	if (IS_ERR(res->phy_reset))
++		return dev_err_probe(dev, PTR_ERR(res->phy_reset), "PHY reset unavailable\n");
++
++	ret = qcom_pcie_get_resources_2_3_2(pcie);
++	if (ret)
++		return ret;
++
++	/*
++	 * Set XO/19 after pm_runtime_get_sync() powers up the RC1 GDSC.
++	 * DT assigned-clocks would run before power-domain attachment.
++	 */
++	for (i = 0; i < res->num_clks; i++) {
++		if (!res->clks[i].id || strcmp(res->clks[i].id, "aux"))
++			continue;
++
++		ret = clk_set_rate(res->clks[i].clk, 1010526);
++		if (ret)
++			return dev_err_probe(dev, ret, "RC1 AUX rate failed\n");
++		return 0;
++	}
++
++	return dev_err_probe(dev, -EINVAL, "missing AUX clock\n");
++}
++
++static void qcom_pcie_deinit_msm8994(struct qcom_pcie *pcie)
++{
++	reset_control_assert(pcie->res.v2_3_2.phy_reset);
++	qcom_pcie_deinit_2_3_2(pcie);
++}
++
++static int qcom_pcie_init_msm8994(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++	int ret;
++	u32 val;
++
++	ret = qcom_pcie_init_2_3_2(pcie);
++	if (ret)
++		return ret;
++
++	ret = reset_control_deassert(pcie->res.v2_3_2.phy_reset);
++	if (ret) {
++		qcom_pcie_deinit_2_3_2(pcie);
++		return ret;
++	}
++
++	/* Angler uses RC1. Restore its access permissions after GDSC on. */
++	ret = qcom_scm_restore_sec_cfg(QCOM_SCM_PCIE1_DEV_ID, 0);
++	if (ret) {
++		qcom_pcie_deinit_msm8994(pcie);
++		return dev_err_probe(dev, ret < 0 ? ret : -EIO,
++				     "RC1 SCM restore failed (%d)\n", ret);
++	}
++
++	val = readl(pcie->parf + PARF_PHY_CTRL);
++	writel(val & ~PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++	/* The 8 MiB aperture uses a relative DBI base. */
++	writel(0, pcie->parf + PARF_DBI_BASE_ADDR);
++	writel(0x365e, pcie->parf + PARF_SYS_CTRL);
++	val = readl(pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT);
++	writel(val | EN, pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT);
++
++	return 0;
++}
++
++static int qcom_pcie_post_init_msm8994(struct qcom_pcie *pcie)
++{
++	struct dw_pcie *pci = pcie->pci;
++	u32 id = dw_pcie_readl_dbi(pci, PCI_VENDOR_ID);
++
++	if (!id || id == U32_MAX)
++		return dev_err_probe(pci->dev, -EIO, "RC1 DBI unavailable (%#x)\n", id);
++
++	dev_dbg(pci->dev, "RC1 PHY ready, DBI ID %#x\n", id);
++	qcom_pcie_clear_aspm_l0s(pci);
++	qcom_pcie_clear_hpc(pci);
++	return 0;
++}
++
+ static int qcom_pcie_post_init_2_3_2(struct qcom_pcie *pcie)
+ {
+ 	u32 val;
+@@ -1316,6 +1408,19 @@
+ 	.post_init = qcom_pcie_post_init_1_0_0,
+ 	.deinit = qcom_pcie_deinit_1_0_0,
+ 	.ltssm_enable = qcom_pcie_2_1_0_ltssm_enable,
++};
++
++static const struct qcom_pcie_ops ops_msm8994 = {
++	.get_resources = qcom_pcie_get_resources_msm8994,
++	.init = qcom_pcie_init_msm8994,
++	.post_init = qcom_pcie_post_init_msm8994,
++	.deinit = qcom_pcie_deinit_msm8994,
++	.ltssm_enable = qcom_pcie_2_3_2_ltssm_enable,
++};
++
++static const struct qcom_pcie_cfg cfg_msm8994 = {
++	.ops = &ops_msm8994,
++	.no_l0s = true,
+ };
+ 
+ /* Qcom IP rev.: 2.3.2	Synopsys IP rev.: 4.21a */
+@@ -1847,6 +1952,7 @@
+ 	{ .compatible = "qcom,pcie-ipq8074", .data = &cfg_2_3_3 },
+ 	{ .compatible = "qcom,pcie-ipq8074-gen3", .data = &cfg_2_9_0 },
+ 	{ .compatible = "qcom,pcie-ipq9574", .data = &cfg_2_9_0 },
++	{ .compatible = "qcom,pcie-msm8994-rc1", .data = &cfg_msm8994 },
+ 	{ .compatible = "qcom,pcie-msm8996", .data = &cfg_2_3_2 },
+ 	{ .compatible = "qcom,pcie-qcs404", .data = &cfg_2_4_0 },
+ 	{ .compatible = "qcom,pcie-sa8540p", .data = &cfg_sc8280xp },

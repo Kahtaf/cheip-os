@@ -1,0 +1,17 @@
+From: Cheip OS angler port
+Subject: [PATCH] dt-bindings: clock: qcom: msm8994: add PCIe RC1 PIPE reset
+
+RC1 uses a dedicated PIPE reset at GCC offset 0x1b94 in addition
+to the PHY reset at 0x1b98. Allocate the next unused reset ID.
+
+Reference: Android MSM 9142a68b659e, drivers/clk/qcom/clock-gcc-8994.c
+---
+--- a/include/dt-bindings/clock/qcom,gcc-msm8994.h
++++ b/include/dt-bindings/clock/qcom,gcc-msm8994.h
+@@ -175,5 +175,6 @@
+ #define PCIE_PHY_1_RESET		3
+ #define QUSB2_PHY_RESET			4
+ #define MSS_RESET				5
++#define PCIE_1_PIPE_RESET		6
+ 
+ #endif

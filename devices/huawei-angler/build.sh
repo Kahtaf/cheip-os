@@ -14,7 +14,7 @@ PMA=https://gitlab.postmarketos.org/postmarketOS/pmaports/-/raw/a34ca2eeb66d7874
 CMDLINE=${CMDLINE:-console=tty0 nr_cpus=4 lk2nd.angler-smp clk_ignore_unused pd_ignore_unused nokaslr panic=10 lk2nd.pass-ramoops rdinit=/init}
 
 apk add --no-cache build-base bison flex clang lld llvm elfutils-dev openssl-dev \
-	perl python3 linux-headers findutils bash bc cpio xz gzip dtc busybox-static >/dev/null
+	perl python3 linux-headers findutils bash bc cpio xz gzip dtc busybox-static wireless-regdb curl >/dev/null
 mkdir -p "$W" "$OUT"
 cd "$W"
 rm -rf linux-$KVER
@@ -43,6 +43,11 @@ done
 # initramfs: busybox and mount-init (mounts userdata, switch_root to its /init)
 R=$W/initramfs; rm -rf "$R"; mkdir -p "$R/bin"
 cp /bin/busybox.static "$R/bin/busybox"
+# Built-in cfg80211 and brcmfmac load these before switch_root: the BCM4358
+# firmware, the board calibration (fetched, SHA-256 pinned) and the signed
+# regulatory database. WIFI_MAC_LOG=<lk2nd log> keeps the handset's own MAC.
+sh "$HERE/files/install-wifi-fw.sh" "$R"
+cp /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s "$R/lib/firmware/"
 install -m755 "$HERE/files/mount-init" "$R/init"
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$W/initramfs.gz"
 python3 "$HERE/files/mkbootimg.py" --kernel "$OUT/Image.gz-dtb" --ramdisk "$W/initramfs.gz" \

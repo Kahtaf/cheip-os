@@ -1,0 +1,105 @@
+From: Cheip OS angler port
+Subject: [PATCH] clk: qcom: gcc-msm8994: fix PCIe RC1 clocks and expose PIPE reset
+
+The RC1 CFG AHB and master AXI entries point at the next branch.
+Use the offsets from the Angler GCC driver. Select XO/19 with the
+16-bit M/N fields after power-up. With the original 8-bit fields
+and early rate assignment, AUX failed its branch status check.
+
+Expose the PHY's 125 MHz PIPE output on mux input 2 and the
+separate PIPE reset. Leave RC0 and USB clock registers alone.
+
+Reference: Android MSM 9142a68b659e, drivers/clk/qcom/clock-gcc-8994.c
+---
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -27,6 +27,7 @@
+ 	P_XO,
+ 	P_GPLL0,
+ 	P_GPLL4,
++	P_PCIE1_PIPE,
+ };
+ 
+ static struct clk_alpha_pll gpll0_early = {
+@@ -892,13 +893,14 @@
+ };
+ 
+ static const struct freq_tbl ftbl_pcie_1_aux_clk_src[] = {
+-	F(1011000, P_XO, 1, 1, 19),
++	F(1010526, P_XO, 1, 1, 19),
+ 	{ }
+ };
+ 
+ static struct clk_rcg2 pcie_1_aux_clk_src = {
+ 	.cmd_rcgr = 0x1b80,
+-	.mnd_width = 8,
++	.parent_map = (const struct parent_map[]){ { P_XO, 0 } },
++	.mnd_width = 16,
+ 	.hid_width = 5,
+ 	.freq_tbl = ftbl_pcie_1_aux_clk_src,
+ 	.clkr.hw.init = &(struct clk_init_data){
+@@ -911,16 +913,25 @@
+ 	},
+ };
+ 
++static const struct freq_tbl ftbl_pcie_1_pipe_clk_src[] = {
++	F(125000000, P_PCIE1_PIPE, 1, 0, 0),
++	{ }
++};
++
+ static struct clk_rcg2 pcie_1_pipe_clk_src = {
+ 	.cmd_rcgr = 0x1b5c,
+ 	.hid_width = 5,
+-	.freq_tbl = ftbl_pcie_pipe_clk_src,
++	.freq_tbl = ftbl_pcie_1_pipe_clk_src,
++	.parent_map = (const struct parent_map[]){
++		{ P_XO, 0 }, { P_PCIE1_PIPE, 2 },
++	},
+ 	.clkr.hw.init = &(struct clk_init_data){
+ 		.name = "pcie_1_pipe_clk_src",
+-		.parent_data = &(const struct clk_parent_data){
+-				.fw_name = "xo",
+-		},
+-		.num_parents = 1,
++		.parent_data = (const struct clk_parent_data[]){
++			{ .fw_name = "xo" },
++			{ .name = "pcie1_phy_pipe_clk" },
++		},
++		.num_parents = 2,
+ 		.ops = &clk_rcg2_ops,
+ 	},
+ };
+@@ -1829,9 +1840,9 @@
+ };
+ 
+ static struct clk_branch gcc_pcie_1_cfg_ahb_clk = {
+-	.halt_reg = 0x1b54,
+-	.clkr = {
+-		.enable_reg = 0x1b54,
++	.halt_reg = 0x1b50,
++	.clkr = {
++		.enable_reg = 0x1b50,
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "gcc_pcie_1_cfg_ahb_clk",
+@@ -1841,9 +1852,9 @@
+ };
+ 
+ static struct clk_branch gcc_pcie_1_mstr_axi_clk = {
+-	.halt_reg = 0x1b50,
+-	.clkr = {
+-		.enable_reg = 0x1b50,
++	.halt_reg = 0x1b4c,
++	.clkr = {
++		.enable_reg = 0x1b4c,
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "gcc_pcie_1_mstr_axi_clk",
+@@ -2629,6 +2640,7 @@
+ 	[MSS_RESET] = { 0x1680 },
+ 	[PCIE_PHY_0_RESET] = { 0x1b18 },
+ 	[PCIE_PHY_1_RESET] = { 0x1b98 },
++	[PCIE_1_PIPE_RESET] = { 0x1b94 },
+ 	[QUSB2_PHY_RESET] = { 0x04b8 },
+ };
+ 

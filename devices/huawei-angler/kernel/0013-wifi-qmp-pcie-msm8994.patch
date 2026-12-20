@@ -1,0 +1,179 @@
+From: Cheip OS angler port
+Subject: [PATCH] phy: qcom: qmp-pcie: support the MSM8994 20 nm PHY
+
+Use the Angler 19.2 MHz sequence and the original interleaved
+register order. The PIPE reset is released after the SerDes starts.
+Avoid reading PCS before power-up when there is no no-CSR reset.
+
+Reference: Android MSM 9142a68b659e, drivers/pci/host/pci-msm.c
+---
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -91,6 +91,65 @@
+ 	[QPHY_START_CTRL]		= QPHY_V6_PCS_START_CONTROL,
+ 	[QPHY_PCS_STATUS]		= QPHY_V6_PCS_PCS_STATUS1,
+ 	[QPHY_PCS_POWER_DOWN_CONTROL]	= QPHY_V6_PCS_POWER_DOWN_CONTROL,
++};
++
++static const unsigned int msm8994_pcie_regs[QPHY_LAYOUT_SIZE] = {
++	[QPHY_SW_RESET]			= 0x00,
++	[QPHY_PCS_POWER_DOWN_CONTROL]	= 0x04,
++	[QPHY_START_CTRL]		= 0x08,
++	[QPHY_PCS_STATUS]		= 0x128,
++};
++
++/*
++ * 20 nm QMP, 19.2 MHz reference, default bandgap trims. Use offsets
++ * from the PHY base to preserve the order of interleaved COM/RX writes
++ * in the angler pci-msm.c sequence (9142a68b659e).
++ */
++static const struct qmp_phy_init_tbl msm8994_pcie_serdes_tbl[] = {
++	QMP_PHY_INIT_CFG(0x048, 0x08), /* QSERDES_COM_SYSCLK_EN_SEL_TXBAND */
++	QMP_PHY_INIT_CFG(0x0ac, 0x82), /* QSERDES_COM_DEC_START1 */
++	QMP_PHY_INIT_CFG(0x10c, 0x03), /* QSERDES_COM_DEC_START2 */
++	QMP_PHY_INIT_CFG(0x100, 0xd5), /* QSERDES_COM_DIV_FRAC_START1 */
++	QMP_PHY_INIT_CFG(0x104, 0xaa), /* QSERDES_COM_DIV_FRAC_START2 */
++	QMP_PHY_INIT_CFG(0x108, 0x4d), /* QSERDES_COM_DIV_FRAC_START3 */
++	QMP_PHY_INIT_CFG(0x09c, 0x03), /* QSERDES_COM_PLLLOCK_CMP_EN */
++	QMP_PHY_INIT_CFG(0x090, 0x06), /* QSERDES_COM_PLLLOCK_CMP1 */
++	QMP_PHY_INIT_CFG(0x094, 0x1a), /* QSERDES_COM_PLLLOCK_CMP2 */
++	QMP_PHY_INIT_CFG(0x114, 0x7c), /* QSERDES_COM_PLL_CRCTRL */
++	QMP_PHY_INIT_CFG(0x034, 0x1f), /* QSERDES_COM_PLL_CP_SETI */
++	QMP_PHY_INIT_CFG(0x038, 0x12), /* QSERDES_COM_PLL_IP_SETP */
++	QMP_PHY_INIT_CFG(0x03c, 0x0f), /* QSERDES_COM_PLL_CP_SETP */
++	QMP_PHY_INIT_CFG(0x024, 0x01), /* QSERDES_COM_PLL_IP_SETI */
++	QMP_PHY_INIT_CFG(0x00c, 0x0f), /* QSERDES_COM_IE_TRIM */
++	QMP_PHY_INIT_CFG(0x010, 0x0f), /* QSERDES_COM_IP_TRIM */
++	QMP_PHY_INIT_CFG(0x014, 0x46), /* QSERDES_COM_PLL_CNTRL */
++	QMP_PHY_INIT_CFG(0x400, 0xf4), /* QSERDES_RX_CDR_CONTROL1 */
++	QMP_PHY_INIT_CFG(0x408, 0x2c), /* QSERDES_RX_CDR_CONTROL_HALF */
++	QMP_PHY_INIT_CFG(0x004, 0xe1), /* QSERDES_COM_PLL_VCOTAIL_EN */
++	QMP_PHY_INIT_CFG(0x04c, 0x91), /* QSERDES_COM_RESETSM_CNTRL */
++	QMP_PHY_INIT_CFG(0x050, 0x07), /* QSERDES_COM_RESETSM_CNTRL2 */
++	QMP_PHY_INIT_CFG(0x0e0, 0x20), /* QSERDES_COM_RES_CODE_START_SEG1 */
++	QMP_PHY_INIT_CFG(0x0e8, 0x77), /* QSERDES_COM_RES_CODE_CAL_CSR */
++	QMP_PHY_INIT_CFG(0x0f0, 0x15), /* QSERDES_COM_RES_TRIM_CONTROL */
++	QMP_PHY_INIT_CFG(0x268, 0x03), /* QSERDES_TX_RCV_DETECT_LVL */
++	QMP_PHY_INIT_CFG(0x414, 0x09), /* QSERDES_RX_UCDR_FO_GAIN */
++	QMP_PHY_INIT_CFG(0x418, 0x04), /* QSERDES_RX_UCDR_SO_GAIN */
++	QMP_PHY_INIT_CFG(0x41c, 0x49), /* QSERDES_RX_UCDR_SO_SATURATION_AND_ENABLE */
++	QMP_PHY_INIT_CFG(0x4a8, 0xff), /* QSERDES_RX_RX_EQ_GAIN1_LSB */
++	QMP_PHY_INIT_CFG(0x4ac, 0x1f), /* QSERDES_RX_RX_EQ_GAIN1_MSB */
++	QMP_PHY_INIT_CFG(0x4b0, 0xff), /* QSERDES_RX_RX_EQ_GAIN2_LSB */
++	QMP_PHY_INIT_CFG(0x4b4, 0x00), /* QSERDES_RX_RX_EQ_GAIN2_MSB */
++	QMP_PHY_INIT_CFG(0x4bc, 0x1e), /* QSERDES_RX_RX_EQU_ADAPTOR_CNTRL2 */
++	QMP_PHY_INIT_CFG(0x4f0, 0x67), /* QSERDES_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1 */
++	QMP_PHY_INIT_CFG(0x4f4, 0x80), /* QSERDES_RX_RX_OFFSET_ADAPTOR_CNTRL2 */
++	QMP_PHY_INIT_CFG(0x4f8, 0x40), /* QSERDES_RX_SIGDET_ENABLES */
++	QMP_PHY_INIT_CFG(0x500, 0xb0), /* QSERDES_RX_SIGDET_CNTRL */
++	QMP_PHY_INIT_CFG(0x504, 0x06), /* QSERDES_RX_SIGDET_DEGLITCH_CNTRL */
++	QMP_PHY_INIT_CFG(0x110, 0x10), /* QSERDES_COM_PLL_RXTXEPCLK_EN */
++	QMP_PHY_INIT_CFG(0x648, 0x10), /* PCIE_PHY_ENDPOINT_REFCLK_DRIVE */
++	QMP_PHY_INIT_CFG(0x650, 0xa3), /* PCIE_PHY_POWER_STATE_CONFIG1 */
++	QMP_PHY_INIT_CFG(0x654, 0x4b), /* PCIE_PHY_POWER_STATE_CONFIG2 */
++	QMP_PHY_INIT_CFG(0x64c, 0x4d), /* PCIE_PHY_RX_IDLE_DTCT_CNTRL */
+ };
+ 
+ static const struct qmp_phy_init_tbl msm8998_pcie_serdes_tbl[] = {
+@@ -3020,6 +3079,7 @@
+ 	unsigned int phy_status;
+ 
+ 	bool skip_start_delay;
++	bool pipe_after_start;
+ 
+ 	/* QMP PHY pipe clock interface rate */
+ 	unsigned long pipe_clock_rate;
+@@ -3543,6 +3603,23 @@
+ 
+ 	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
+ 	.phy_status		= PHYSTATUS,
++};
++
++static const struct qmp_phy_cfg msm8994_pciephy_cfg = {
++	.lanes = 1,
++	.offsets = &(const struct qmp_pcie_offsets) { .pcs = 0x600 },
++	.tbls = {
++		.serdes = msm8994_pcie_serdes_tbl,
++		.serdes_num = ARRAY_SIZE(msm8994_pcie_serdes_tbl),
++	},
++	.reset_list = (const char * const[]) { "pipe" },
++	.num_resets = 1,
++	.vreg_list = qmp_phy_vreg_l,
++	.num_vregs = ARRAY_SIZE(qmp_phy_vreg_l),
++	.regs = msm8994_pcie_regs,
++	.pwrdn_ctrl = SW_PWRDN | REFCLK_DRV_DSBL,
++	.phy_status = BIT(6),
++	.pipe_after_start = true,
+ };
+ 
+ static const struct qmp_phy_cfg msm8998_pciephy_cfg = {
+@@ -4332,10 +4409,9 @@
+ 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs = qmp->pcs;
+-	bool phy_initialized = !!(readl(pcs + cfg->regs[QPHY_START_CTRL]));
+ 	int ret;
+ 
+-	qmp->skip_init = qmp->nocsr_reset && phy_initialized;
++	qmp->skip_init = qmp->nocsr_reset && readl(pcs + cfg->regs[QPHY_START_CTRL]);
+ 	/*
+ 	 * We need to check the existence of init sequences in two cases:
+ 	 * 1. The PHY doesn't support no_csr reset.
+@@ -4357,7 +4433,7 @@
+ 	 * Toggle BCR reset for PHY that doesn't support no_csr reset or has not
+ 	 * been initialized.
+ 	 */
+-	if (!qmp->skip_init) {
++	if (!qmp->skip_init && !cfg->pipe_after_start) {
+ 		ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+ 		if (ret) {
+ 			dev_err(qmp->dev, "reset assert failed\n");
+@@ -4373,7 +4449,7 @@
+ 
+ 	usleep_range(200, 300);
+ 
+-	if (!qmp->skip_init) {
++	if (!qmp->skip_init && !cfg->pipe_after_start) {
+ 		ret = reset_control_bulk_deassert(cfg->num_resets, qmp->resets);
+ 		if (ret) {
+ 			dev_err(qmp->dev, "reset deassert failed\n");
+@@ -4441,6 +4517,20 @@
+ 	qmp_pcie_init_registers(qmp, &cfg->tbls);
+ 	qmp_pcie_init_registers(qmp, mode_tbls);
+ 
++	/* MSM8994 needs the SerDes running before releasing PIPE reset. */
++	if (cfg->pipe_after_start) {
++		qphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
++		qphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
++		usleep_range(1000, 1200);
++
++		ret = reset_control_bulk_deassert(cfg->num_resets, qmp->resets);
++		if (ret)
++			return ret;
++		ret = clk_set_rate(qmp->pipe_clks[0].clk, qmp->pipe_clk_fixed.fixed_rate);
++		if (ret)
++			return dev_err_probe(qmp->dev, ret, "cannot select PIPE clock\n");
++	}
++
+ skip_tbls_init:
+ 	ret = clk_bulk_prepare_enable(qmp->num_pipe_clks, qmp->pipe_clks);
+ 	if (ret)
+@@ -4452,7 +4542,7 @@
+ 		goto err_disable_pipe_clk;
+ 	}
+ 
+-	if (qmp->skip_init)
++	if (qmp->skip_init || cfg->pipe_after_start)
+ 		goto skip_serdes_start;
+ 
+ 	/* Pull PHY out of reset state */
+@@ -5011,6 +5101,9 @@
+ 	}, {
+ 		.compatible = "qcom,ipq9574-qmp-gen3x2-pcie-phy",
+ 		.data = &ipq9574_gen3x2_pciephy_cfg,
++	}, {
++		.compatible = "qcom,msm8994-qmp-pcie-phy",
++		.data = &msm8994_pciephy_cfg,
+ 	}, {
+ 		.compatible = "qcom,msm8998-qmp-pcie-phy",
+ 		.data = &msm8998_pciephy_cfg,
