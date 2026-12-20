@@ -49,3 +49,9 @@ Compile files/angler-pcm-test.c with linux-headers, tinyalsa-dev and tinyalsa-st
 on aarch64 Alpine using `gcc -Os -static -s angler-pcm-test.c -ltinyalsa -o pcm-test`.
 Run `timeout 15 ./pcm-test` on the handset. The helper sets both gains
 to zero, enables the route, writes silence and disables the route.
+
+The silent test writes 470 periods of 1024 frames and checks ALSA status
+every 47 periods. Require a running stream, a steadily advancing hardware
+pointer, 481280 submitted frames, at least 477184 consumed frames and
+9.5–11 seconds elapsed. Earlier short tests that checked only write
+return values could pass with the PCM still in PREPARED state.

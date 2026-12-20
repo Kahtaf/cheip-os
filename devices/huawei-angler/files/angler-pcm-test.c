@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Static test for a rootfs without ALSA tools. Send only digital silence.
 #include <stdio.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+#include <sound/asound.h>
 #include <string.h>
 #include <stdint.h>
 #include <tinyalsa/asoundlib.h>
@@ -29,7 +33,9 @@ int main(void)
 	};
 	struct mixer *m = mixer_open(0);
 	struct pcm *p;
-	int rc = 1;
+	int rc = 1, fd;
+	struct timespec start, now;
+	unsigned long last = 0;
 
 	if (!m || !strstr(mixer_get_name(m), "Angler")) {
 		fprintf(stderr, "Angler card 0 unavailable\n");
@@ -47,19 +53,50 @@ int main(void)
 	    set_control(m, "Right Speaker Volume", 0) ||
 	    set_control(m, route, 1))
 		goto out;
-	p = pcm_open(0, 0, PCM_OUT, &cfg);
+	p = pcm_open(0, 0, PCM_OUT | PCM_NORESTART, &cfg);
 	if (!p || !pcm_is_ready(p)) {
 		fprintf(stderr, "Open: %s\n", p ? pcm_get_error(p) : "allocation failed");
 		goto close;
 	}
-	for (int i = 0; i < 24; ++i) {
-		int n = pcm_writei(p, silence, 1024);
-		if (n != 1024) {
-			fprintf(stderr, "Period %d returned %d: %s\n", i, n, pcm_get_error(p));
+	fd = pcm_get_file_descriptor(p);
+	if (pcm_get_config(p)->period_size != 1024 ||
+	    pcm_get_config(p)->period_count != 4) {
+		fprintf(stderr, "Unexpected period geometry\n");
+		goto close;
+	}
+	if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+		perror("prepare");
+		goto close;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (int i = 1; i <= 470; ++i) {
+		struct snd_pcm_status st = {};
+		long elapsed;
+
+		if (write(fd, silence, sizeof(silence)) != sizeof(silence)) {
+			fprintf(stderr, "Incomplete write at period %d\n", i);
 			goto close;
 		}
+		if (i % 47)
+			continue;
+		if (ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st) < 0) {
+			perror("status");
+			goto close;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		elapsed = (now.tv_sec - start.tv_sec) * 1000 +
+			  (now.tv_nsec - start.tv_nsec) / 1000000;
+		printf("period=%d state=%d appl=%lu hw=%lu ms=%ld\n",
+		       i, st.state, st.appl_ptr, st.hw_ptr, elapsed);
+		if (st.state != SNDRV_PCM_STATE_RUNNING || st.appl_ptr != i * 1024UL ||
+		    st.hw_ptr <= last || st.hw_ptr > st.appl_ptr ||
+		    st.appl_ptr - st.hw_ptr > 4096 ||
+		    (i == 470 && (elapsed < 9500 || elapsed > 11000))) {
+			fprintf(stderr, "Playback progress unverified\n");
+			goto close;
+		}
+		last = st.hw_ptr;
 	}
-	puts("PCM accepted 24576 silent frames");
 	rc = 0;
 close:
 	if (p)
