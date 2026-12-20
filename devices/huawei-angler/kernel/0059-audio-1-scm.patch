@@ -1,0 +1,68 @@
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -79,6 +79,7 @@
+ int qcom_scm_pas_auth_and_reset(u32 peripheral);
+ int qcom_scm_pas_shutdown(u32 peripheral);
+ bool qcom_scm_pas_supported(u32 peripheral);
++int qcom_scm_share_audio_heap(phys_addr_t base, size_t size);
+ 
+ int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val);
+ int qcom_scm_io_writel(phys_addr_t addr, unsigned int val);
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -104,6 +104,7 @@
+ #define QCOM_SCM_PIL_PAS_SHUTDOWN	0x06
+ #define QCOM_SCM_PIL_PAS_IS_SUPPORTED	0x07
+ #define QCOM_SCM_PIL_PAS_MSS_RESET	0x0a
++#define QCOM_SCM_PIL_SHARE_HEAP		0x0b
+ 
+ #define QCOM_SCM_SVC_IO			0x05
+ #define QCOM_SCM_IO_READ		0x01
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -798,6 +798,45 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_pas_supported);
+ 
++/**
++ * qcom_scm_share_audio_heap() - grant ADSP access to a reserved audio pool
++ * @base: page-aligned physical start
++ * @size: length in bytes
++ *
++ * MSM8994 uses the PIL shared-heap ABI with processor 1 and read/write
++ * access. There is no matching revoke, so the caller must keep this
++ * range reserved for audio for the lifetime of the system.
++ *
++ * Return: zero on success or a negative errno.
++ */
++int qcom_scm_share_audio_heap(phys_addr_t base, size_t size)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_PIL,
++		.cmd = QCOM_SCM_PIL_SHARE_HEAP,
++		.arginfo = QCOM_SCM_ARGS(4),
++		.args = { base, size, 1, BIT(0) | BIT(1) },
++		.owner = ARM_SMCCC_OWNER_SIP,
++	};
++	struct qcom_scm_res res = {};
++	int ret;
++
++	if (!size || !PAGE_ALIGNED(base) || !PAGE_ALIGNED(size) ||
++	    base > U32_MAX || size > U32_MAX || size - 1 > U32_MAX - base)
++		return -EINVAL;
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++	if (!__qcom_scm_is_call_available(__scm->dev, desc.svc, desc.cmd))
++		return -EOPNOTSUPP;
++
++	ret = qcom_scm_call(__scm->dev, &desc, &res);
++	if (ret)
++		return ret;
++
++	return res.result[0] ? -EIO : 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_share_audio_heap);
++
+ static int __qcom_scm_pas_mss_reset(struct device *dev, bool reset)
+ {
+ 	struct qcom_scm_desc desc = {
