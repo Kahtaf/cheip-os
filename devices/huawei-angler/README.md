@@ -43,6 +43,8 @@ computer and a USB cable. Everything on the phone is erased.
    `/var/lib/cheip/shell.env`, and an fstab line for `/dev/mmcblk1p44`.
    Alpine edge moved `udevd` to `/usr/bin`: link it as `/sbin/udevd` or udev
    never starts and the touchscreen is ignored.
+   Add `rc_coldplug="NO"` to `/etc/conf.d/udev-trigger`: the full coldplug
+   walk keeps the shell from starting for about 70 s (11 s without it).
 3. Start fastboot (Volume Down + Power) and write the rootfs:
    `fastboot flash userdata cheip-root.simg` (a sparse image, `img2simg`).
 4. Erase `boot` and `recovery` so a reset lands in fastboot and not in
