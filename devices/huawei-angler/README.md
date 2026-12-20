@@ -42,7 +42,8 @@ computer and a USB cable. Everything on the phone is erased.
    stays on UTC. Add to it: `files/rootfs-init` as
    `/init`, `out/mem` and `out/cyc` in `/usr/local/bin`, `cpuclk/setfreq.sh`,
    `probe.sh`, `stress.sh`, `out/angler_mx.ko` and `out/angler_s8.ko` in
-   `/usr/local/lib/angler`, `SLINT_SCALE_FACTOR=2` in
+   `/usr/local/lib/angler`, `files/angler-rtc` as `/usr/local/sbin/angler-rtc`
+   (the clock survives power-off through the PMIC RTC), `SLINT_SCALE_FACTOR=2` in
    `/var/lib/cheip/shell.env`, and an fstab line for `/dev/mmcblk1p44`.
    Alpine edge moved `udevd` to `/usr/bin`: link it as `/sbin/udevd` or udev
    never starts and the touchscreen is ignored.
