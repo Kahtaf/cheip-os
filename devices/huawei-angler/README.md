@@ -1,0 +1,62 @@
+# Google Nexus 6P (huawei-angler)
+
+Work in progress. Cheip OS boots from the internal memory, the shell shows and
+takes touch, and the phone charges. It still needs a computer to start: the
+boot image is sent with `fastboot boot` every time (see "Next").
+
+Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
+
+| Works | Notes |
+|---|---|
+| Display | simpledrm on the bootloader's framebuffer: 720x1280 XRGB8888, scaled 2x to the panel by the MDP pipes, refreshed at 60 Hz by `files/rootfs-init` |
+| Touch | Synaptics S3718AR over RMI4 (`kernel/0006`) |
+| Charging, battery | PMI8994 SMBCHG and fuel gauge (`kernel/0008`-`0010`), conservative limits: 4.2 V, 1 A |
+| CPU | four A53 cores (lk2nd patch in `lk2nd/`), 960 MHz (`cpuclk/`) |
+| Power key, USB | USB gadget: network and a serial console |
+| Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
+
+Missing: GPU (Adreno 430), Wi-Fi (BCM4358 on PCIe: msm8994 has no PCIe in
+mainline; patches in progress), Bluetooth, audio, modem, camera, brightness,
+suspend, cpufreq, the A57 cores, the fuel gauge's percentage (not calibrated).
+
+## Install
+
+You need an unlocked bootloader (`fastboot flashing unlock`), fastboot on a
+computer and a USB cable. Everything on the phone is erased.
+
+1. Build: `sh devices/huawei-angler/build.sh` on aarch64 Alpine (see the
+   comment at its top) gives `out/boot.img`, `out/mem` and `out/cyc`.
+   Build lk2nd 23.1 for msm8994 with `lk2nd/0001-msm8994-smp.patch`
+   (`lk2nd/SMP.md`).
+2. Make a Cheip OS rootfs (postmarketOS edge for huawei-angler with the
+   Cheip OS packages) as an ext4 image. Add to it: `files/rootfs-init` as
+   `/init`, `out/mem` and `out/cyc` in `/usr/local/bin`, `cpuclk/setfreq.sh`,
+   `probe.sh`, `stress.sh` and the `angler_mx.ko` built by `cpuclk/mx/build.sh`
+   in `/usr/local/lib/angler`, `SLINT_SCALE_FACTOR=2` in
+   `/var/lib/cheip/shell.env`, and an fstab line for `/dev/mmcblk1p44`.
+   Alpine edge moved `udevd` to `/usr/bin`: link it as `/sbin/udevd` or udev
+   never starts and the touchscreen is ignored.
+3. Start fastboot (Volume Down + Power) and write the rootfs:
+   `fastboot flash userdata cheip-root.simg` (a sparse image, `img2simg`).
+4. Erase `boot` and `recovery` so a reset lands in fastboot and not in
+   Android: `fastboot erase boot`, `fastboot erase recovery`.
+5. Every start: `fastboot boot lk2nd.img`, wait for lk2nd's fastboot, then
+   `fastboot boot out/boot.img`.
+
+The way back: flash a factory image from Google (`flash-all`).
+
+## Known issues
+
+- `files/rootfs-init` is bring-up code: it opens a root shell on the USB
+  serial port without a password and resets the phone after 30 minutes
+  (charging is new). Remove both before daily use.
+- A reboot from the running system takes 4-6 minutes to reach fastboot.
+- The CPU renderer is still slow at 960 MHz: the real fix is the msm DRM
+  driver for this panel (MDP5, dual DSI, s6e3ha3) and freedreno for the a430.
+
+## Next
+
+1. Boot without a computer: lk2nd in `boot`, the Cheip OS boot image after it.
+2. Panel driver and GPU, then brightness.
+3. Wi-Fi (PCIe RC1 + brcmfmac), audio, modem.
+4. The A53 cluster above 960 MHz (needs the S8 rail raised), the A57 cluster.

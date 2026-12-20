@@ -1,0 +1,22 @@
+{
+  "_": "Install steps for the Google Nexus 6P (huawei-angler). Cheip OS goes to userdata; for now the phone is started from a computer every time (fastboot boot).",
+  "methods": {
+    "fastboot": {
+      "name": { "en": "Install to the internal memory (fastboot, started from a computer)" },
+      "summary": { "en": "Replaces Android. Cheip OS goes to the userdata partition; lk2nd and the boot image are sent from the computer at every start." },
+      "requirements": { "en": [
+        "Nexus 6P with the bootloader unlocked (fastboot flashing unlock)",
+        "A USB data cable and fastboot on the computer",
+        "A backup: everything on the phone is erased"
+      ] },
+      "steps": [
+        { "title": { "en": "Start fastboot" }, "body": { "en": "With the phone off, hold Volume Down + Power." } },
+        { "title": { "en": "Write Cheip OS" }, "body": { "en": "`fastboot flash userdata cheip-root.simg`" } },
+        { "title": { "en": "Remove Android's boot images" }, "body": { "en": "`fastboot erase boot` and `fastboot erase recovery`, so a reset comes back to fastboot." } },
+        { "title": { "en": "Start lk2nd" }, "body": { "en": "`fastboot boot lk2nd.img`, then wait a few seconds for its fastboot." } },
+        { "title": { "en": "Start Cheip OS" }, "body": { "en": "`fastboot boot boot.img`. Repeat these last two steps at every start." } }
+      ],
+      "revert": { "en": "Flash a Nexus 6P factory image from Google with its flash-all script." }
+    }
+  }
+}
