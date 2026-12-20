@@ -154,7 +154,8 @@ done ) &
 # but can't be set: angler-rtc adds the offset saved at the last shutdown,
 # so Cheip's last-time fallback and the network clock start close to right
 if [ -x /usr/local/sbin/angler-rtc ]; then
-	/usr/local/sbin/angler-rtc restore >/dev/null 2>&1 && log "clock from the RTC: $(date)"
+	[ -s /var/lib/cheip/rtc-offset ] && /usr/local/sbin/angler-rtc restore >/dev/null 2>&1 &&
+		log "clock from the RTC: $(date)"
 	mkdir -p /etc/local.d
 	[ -e /etc/local.d/angler-rtc.stop ] || printf '#!/bin/sh\n/usr/local/sbin/angler-rtc save\n' > /etc/local.d/angler-rtc.stop
 	chmod 755 /etc/local.d/angler-rtc.stop
