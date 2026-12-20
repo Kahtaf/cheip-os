@@ -31,7 +31,7 @@ configuration. Check S2 after the nominal vote before enabling clocks.
 +obj-$(CONFIG_QCOM_MSM8994_GPU_POWER) += msm8994-gpu-power.o
 --- /dev/null
 +++ b/drivers/soc/qcom/msm8994-gpu-power.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,260 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* MSM8994 Oxili, first fixed operating point. No runtime collapse yet. */
 +#include <linux/clk.h>
@@ -122,7 +122,7 @@ configuration. Check S2 after the nominal vote before enabling clocks.
 +	struct device_node *np = of_parse_phandle(dev->of_node, "qcom,s2-pmic", 0);
 +	struct spmi_device *pmic;
 +	struct regmap *map;
-+	unsigned int val, status;
++	unsigned int val, status, enable, range;
 +	int ret = -EPROBE_DEFER;
 +
 +	if (!np)
@@ -136,10 +136,22 @@ configuration. Check S2 after the nominal vote before enabling clocks.
 +	if (map && pmic->usid == 3) {
 +		ret = regmap_read(map, 0x1708, &status);
 +		if (!ret)
++			ret = regmap_read(map, 0x1740, &range);
++		if (!ret)
 +			ret = regmap_read(map, 0x1741, &val);
-+		if (!ret && (status != 0x81 || val != 0xa1)) {
-+			dev_err(dev, "unexpected S2 status %02x selector %02x\n", status, val);
-+			ret = -ERANGE;
++		if (!ret)
++			ret = regmap_read(map, 0x1746, &enable);
++		if (!ret) {
++			/* RPM adjusts S2 at a fixed corner. The range-zero FTS2.5
++			 * selector describes the requested setpoint, not a measurement.
++			 */
++			dev_info(dev, "S2 status=%02x enable=%02x range=%02x selector=%02x\n",
++				 status, enable, range, val);
++			if (!(status & BIT(7)) || !(enable & BIT(7)) || range ||
++			    val < 0x80 || val > 0xcb) {
++				dev_err(dev, "S2 not ready, disabled or out of range\n");
++				ret = -ERANGE;
++			}
 +		}
 +	}
 +	device_unlock(&pmic->dev);
@@ -260,7 +272,7 @@ configuration. Check S2 after the nominal vote before enabling clocks.
 +	}
 +	/* No validated collapse sequence. Keep the provider until reboot. */
 +	__module_get(THIS_MODULE);
-+	dev_info(dev, "Oxili ready 180 MHz corner 4 S2=a1 EBI=572 MiB/s SP/TP on\n");
++	dev_info(dev, "Oxili ready 180 MHz corner 4 EBI=572 MiB/s SP/TP on\n");
 +	return 0;
 +}
 +
