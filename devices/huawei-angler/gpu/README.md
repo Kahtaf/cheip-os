@@ -2,6 +2,8 @@
 
 This opt-in RAM image exercises Linux 6.16 drm/msm on board 8023. The regular build skips patches 0017 through 0023. The test uses the bootloader framebuffer and a separate DRM render node. It does not mount userdata, start the shell, or enable Wi-Fi. It exposes a root shell over USB ACM. Use a trusted host and cable.
 
+On VN2, run 4 passed CP_ME_INIT and both distinct fences with interrupt status 0x00100000, no errors, scratch 0x4301c0de and all 1023 guards unchanged. The phone returned to fastboot. Continue with the [Cheip UI trial](UI.md).
+
 ## Build
 
 From the checkout root on an arm64 Docker host, run

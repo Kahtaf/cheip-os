@@ -16,7 +16,9 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Power key, USB | USB gadget: network and a serial console |
 | Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
 
-Missing: GPU (Adreno 430), Bluetooth, audio, modem, camera, brightness,
+[Adreno 430](gpu/README.md) passed two DRM submissions and GPU memory readback. The [GPU UI profile](gpu/UI.md) tests Slint through Mesa with the existing display and a software fallback.
+
+Missing: Bluetooth, audio, modem, camera, brightness,
 suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
 estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 
@@ -71,8 +73,7 @@ The way back: flash a factory image from Google (`flash-all`).
 - There is no thermal governor and no CPU temperature reading: the A53
   cores run at 1555.2 MHz all the time (`echo 960 > /etc/angler-mhz` for
   less, `touch /etc/angler-768` to stay at the boot clock).
-- The CPU renderer is still slow: the real fix is the msm DRM
-  driver for this panel (MDP5, dual DSI, s6e3ha3) and freedreno for the a430.
+- The regular image uses CPU rendering. The GPU UI profile still uses simpledrm for scanout.
 
 ## Next
 
