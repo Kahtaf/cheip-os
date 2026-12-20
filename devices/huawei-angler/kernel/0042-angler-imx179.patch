@@ -1,0 +1,219 @@
+From: Cheip OS angler port
+Subject: [PATCH] media: add Angler read-only IMX179 subdevice and rear ID diagnostic
+
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -162,3 +162,4 @@
+ obj-$(CONFIG_VIDEO_VPX3220) += vpx3220.o
+ obj-$(CONFIG_VIDEO_WM8739) += wm8739.o
+ obj-$(CONFIG_VIDEO_WM8775) += wm8775.o
++obj-$(CONFIG_VIDEO_QCOM_CAMSS) += angler-imx179.o
+--- /dev/null
++++ b/drivers/media/i2c/angler-imx179.c
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Angler stage 2. Report the reset mode, never program a guessed PLL table. */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-subdev.h>
++
++static bool rear;
++module_param(rear, bool, 0400);
++MODULE_PARM_DESC(rear, "Also try rear ID at CCI0 address 0x1a");
++
++struct angler_sensor {
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_mbus_framefmt fmt;
++};
++
++static int angler_read(struct i2c_client *client, u16 reg, u8 *data, u16 len)
++{
++	u8 addr[] = { reg >> 8, reg };
++	struct i2c_msg msgs[] = {
++		{ .addr = client->addr, .len = sizeof(addr), .buf = addr },
++		{ .addr = client->addr, .flags = I2C_M_RD, .len = len, .buf = data },
++	};
++	int ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++
++	if (ret != ARRAY_SIZE(msgs))
++		return ret < 0 ? ret : -EIO;
++	dev_info(&client->dev, "reg %04x: %*ph\n", reg, len, data);
++	return 0;
++}
++
++static int angler_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++		      struct v4l2_subdev_format *fmt)
++{
++	struct angler_sensor *s = container_of(sd, struct angler_sensor, sd);
++
++	if (!s->fmt.width)
++		return -ENODATA;
++	fmt->format = s->fmt;
++	return 0;
++}
++
++static const struct v4l2_subdev_pad_ops angler_pad_ops = {
++	.get_fmt = angler_fmt,
++	.set_fmt = angler_fmt,
++};
++
++static const struct v4l2_subdev_ops angler_ops = {
++	.pad = &angler_pad_ops,
++};
++
++static int angler_identify(struct i2c_client *client, struct angler_sensor *s)
++{
++	static const struct { u16 reg; u8 len; } banks[] = {
++		{ 0x0100, 5 }, { 0x0112, 3 }, { 0x0136, 2 },
++		{ 0x0202, 4 }, { 0x0300, 12 }, { 0x030c, 4 },
++		{ 0x0340, 12 }, { 0x034c, 4 }, { 0x0380, 8 },
++		{ 0x0400, 6 }, { 0x0820, 4 }, { 0x0900, 3 },
++	};
++	u8 buf[12], bits = 0;
++	int i, ret;
++
++	ret = angler_read(client, 0, buf, 6);
++	if (ret)
++		return ret;
++	if (client->addr == 0x1a) {
++		dev_info(&client->dev, "rear candidates @0000=%04x @0002=%04x\n",
++			 get_unaligned_be16(buf), get_unaligned_be16(buf + 2));
++		angler_read(client, 0x0016, buf, 2);
++		return 0;
++	}
++	if ((buf[2] != 0x81 && buf[2] != 0x01) || buf[3] != 0x79)
++		return -ENODEV;
++	dev_info(&client->dev, "front ID %04x accepted\n", get_unaligned_be16(buf + 2));
++	for (i = 0; i < ARRAY_SIZE(banks); i++) {
++		ret = angler_read(client, banks[i].reg, buf, banks[i].len);
++		if (ret) {
++			dev_warn(&client->dev, "read %04x failed: %d\n", banks[i].reg, ret);
++			continue;
++		}
++		if (banks[i].reg == 0x0112 && buf[0] == buf[1])
++			bits = buf[0];
++		if (banks[i].reg == 0x034c && bits == 10) {
++			u16 w = get_unaligned_be16(buf);
++			u16 h = get_unaligned_be16(buf + 2);
++
++			if (w && h && w <= 3280 && h <= 2464) {
++				s->fmt.width = w;
++				s->fmt.height = h;
++				s->fmt.code = MEDIA_BUS_FMT_SRGGB10_1X10;
++				s->fmt.field = V4L2_FIELD_NONE;
++				s->fmt.colorspace = V4L2_COLORSPACE_RAW;
++			}
++		}
++	}
++	return 0;
++}
++
++static int angler_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	static const struct regulator_bulk_data supplies[] = {
++		{ .supply = "vdig" }, { .supply = "vana" }, { .supply = "vio" }
++	};
++	struct regulator_bulk_data *rails;
++	struct gpio_desc *reset;
++	struct clk *mclk;
++	struct angler_sensor *s;
++	int ret, i;
++
++	if (client->addr == 0x1a && !rear)
++		return -ENODEV;
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "reset GPIO\n");
++	mclk = devm_clk_get(dev, NULL);
++	if (IS_ERR(mclk))
++		return dev_err_probe(dev, PTR_ERR(mclk), "MCLK\n");
++	/* Devres keeps the consumer array through failed probe or unbind. */
++	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(supplies),
++					    supplies, &rails);
++	if (ret)
++		return dev_err_probe(dev, ret, "camera supplies\n");
++
++	/* Match the Angler sony_imx179 EEPROM power sequence. */
++	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
++		dev_info(dev, "enabling %s\n", rails[i].supply);
++		ret = regulator_enable(rails[i].consumer);
++		if (ret) {
++			dev_err(dev, "enable %s: %d\n", rails[i].supply, ret);
++			goto off;
++		}
++		usleep_range(1000, 1500);
++	}
++	msleep(30);
++	gpiod_set_value_cansleep(reset, 0);
++	msleep(30);
++	dev_info(dev, "enabling MCLK\n");
++	ret = clk_prepare_enable(mclk);
++	if (ret) {
++		dev_err(dev, "MCLK enable: %d\n", ret);
++		goto off;
++	}
++	msleep(6);
++	dev_info(dev, "MCLK=%lu Hz\n", clk_get_rate(mclk));
++	ret = angler_identify(client, s);
++	clk_disable_unprepare(mclk);
++off:
++	gpiod_set_value_cansleep(reset, 1);
++	while (i--)
++		if (regulator_disable(rails[i].consumer))
++			dev_warn(dev, "disable %s failed\n", rails[i].supply);
++	if (ret || client->addr == 0x1a)
++		return ret;
++
++	v4l2_i2c_subdev_init(&s->sd, client, &angler_ops);
++	s->sd.flags = V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		return ret;
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret)
++		media_entity_cleanup(&s->sd.entity);
++	return ret;
++}
++
++static void angler_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++
++	if (sd) {
++		v4l2_async_unregister_subdev(sd);
++		media_entity_cleanup(&sd->entity);
++	}
++}
++
++static const struct of_device_id angler_ids[] = {
++	{ .compatible = "sony,imx179" },
++	{ .compatible = "huawei,angler-rear-id" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, angler_ids);
++
++static struct i2c_driver angler_driver = {
++	.driver = {
++		.name = "angler-imx179",
++		.of_match_table = angler_ids,
++	},
++	.probe = angler_probe,
++	.remove = angler_remove,
++};
++module_i2c_driver(angler_driver);
++MODULE_DESCRIPTION("Angler front sensor subdevice and rear ID diagnostic");
++MODULE_LICENSE("GPL");
