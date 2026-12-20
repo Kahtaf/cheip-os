@@ -4,28 +4,28 @@
   "arch": "aarch64",
   "pmos_device": "huawei-angler",
   "status": "port",
-  "maintainer": "",
+  "maintainer": "kahtaf",
   "works": [
     "display",
     "touch",
     "charging",
     "battery",
     "usb",
-    "power-key"
+    "power-key",
+    "wifi",
+    "cpufreq"
   ],
   "missing": [
     "gpu",
-    "wifi",
     "bluetooth",
     "audio",
     "modem",
     "camera",
     "backlight",
     "suspend",
-    "cpufreq",
     "a57-cores",
     "boot-without-computer"
   ],
   "install": "emmc",
-  "notes": "MSM8994 (Snapdragon 810), 3 GB RAM, Adreno 430, 1440x2560 AMOLED (Samsung s6e3ha3, dual-DSI command mode). pmaports kernel linux-postmarketos-qcom-msm8994 (6.16) with the patches in kernel/. lk2nd 23.1 with an msm8994 SMP patch starts the four A53 cores (the A57 cluster stays off: Nexus 6P boot loops are usually blamed on it). Cheip OS runs from userdata. The shell renders on the CPU (linuxkms-software, simpledrm) at 720x1280, scaled 2x by the display hardware, refreshed at 60 Hz by a register kick until there is a panel driver. A53 cluster at 960 MHz (stock max 1555 MHz needs voltage control). Tested on ANGLER-VN2 (board-id 8023). Work in progress."
+  "notes": "MSM8994 (Snapdragon 810), 3 GB RAM, Adreno 430, 1440x2560 AMOLED (Samsung s6e3ha3, dual-DSI command mode). pmaports kernel linux-postmarketos-qcom-msm8994 (6.16) with the patches in kernel/. lk2nd 23.1 with an msm8994 SMP patch starts the four A53 cores (the A57 cluster stays off: Nexus 6P boot loops are usually blamed on it). Cheip OS runs from userdata. The shell renders on the CPU (linuxkms-software, simpledrm) at 720x1280, scaled 2x by the display hardware, refreshed at 60 Hz by a register kick until there is a panel driver. A53 cluster at 1555.2 MHz (S8 voltage set by kernel modules). Wi-Fi: BCM4358 on PCIe. Tested on ANGLER-VN2 (board-id 8023). Work in progress."
 }
