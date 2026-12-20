@@ -1,0 +1,116 @@
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -9,4 +9,5 @@
+ 
+ #include "msm8994.dtsi"
+ #include "pm8994.dtsi"
++#include "angler-audio.dtsi"
+ #include "pmi8994.dtsi"
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/angler-audio.dtsi
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++
++&{/soc@0/remoteproc@fe200000/smd-edge/apr} {
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	service@3 {
++		compatible = "qcom,q6core";
++		reg = <APR_SVC_ADSP_CORE>;
++	};
++
++	service@4 {
++		compatible = "qcom,q6afe";
++		reg = <APR_SVC_AFE>;
++		angler_afe: dais {
++			compatible = "qcom,q6afe-dais";
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#sound-dai-cells = <1>;
++			dai@16 {
++				reg = <QUATERNARY_MI2S_RX>;
++				qcom,sd-lines = <0>;
++			};
++		};
++	};
++
++	service@7 {
++		compatible = "qcom,q6asm";
++		reg = <APR_SVC_ASM>;
++		angler_asm: dais {
++			compatible = "qcom,q6asm-dais";
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#sound-dai-cells = <1>;
++			dai@0 {
++				reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
++				direction = <Q6ASM_DAI_RX>;
++			};
++		};
++	};
++
++	service@8 {
++		compatible = "qcom,q6adm";
++		reg = <APR_SVC_ADM>;
++		angler_route: routing {
++			compatible = "qcom,q6adm-routing";
++			#sound-dai-cells = <0>;
++		};
++	};
++};
++
++&rpm_requests {
++	regulators-0 {
++		lvs2 { regulator-always-on; };
++	};
++};
++
++&blsp2_i2c1 {
++	/* Like touch, use QUP PIO instead of waiting for the BLSP BAM. */
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
++	status = "okay";
++	amp_l: amplifier@31 {
++		compatible = "maxim,max98925";
++		reg = <0x31>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "Left";
++	};
++	amp_r: amplifier@34 {
++		compatible = "maxim,max98925";
++		reg = <0x34>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "Right";
++	};
++};
++
++&tlmm {
++	angler_quat: quat-mi2s-state {
++		pins = "gpio58", "gpio59", "gpio60";
++		function = "qua_mi2s";
++		drive-strength = <4>;
++		bias-disable;
++	};
++};
++
++/ {
++	sound {
++		compatible = "huawei,angler-audio";
++		model = "Angler";
++		pinctrl-names = "default";
++		pinctrl-0 = <&angler_quat>;
++		multimedia-dai-link {
++			link-name = "MultiMedia1";
++			cpu { sound-dai = <&angler_asm MSM_FRONTEND_DAI_MULTIMEDIA1>; };
++		};
++		speaker-dai-link {
++			link-name = "Quaternary MI2S";
++			cpu { sound-dai = <&angler_afe QUATERNARY_MI2S_RX>; };
++			platform { sound-dai = <&angler_route>; };
++			codec { sound-dai = <&amp_l>, <&amp_r>; };
++		};
++	};
++};

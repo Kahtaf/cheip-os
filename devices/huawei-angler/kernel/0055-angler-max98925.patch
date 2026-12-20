@@ -1,0 +1,54 @@
+--- a/sound/soc/codecs/max98925.c
++++ b/sound/soc/codecs/max98925.c
+@@ -6,6 +6,7 @@
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/cdev.h>
+@@ -97,7 +98,7 @@
+ static int max98925_dac_event(struct snd_soc_dapm_widget *w,
+ 		struct snd_kcontrol *kcontrol, int event)
+ {
+-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct max98925_priv *max98925 = snd_soc_component_get_drvdata(component);
+ 
+ 	switch (event) {
+@@ -425,7 +426,9 @@
+ 	struct snd_soc_component *component = dai->component;
+ 	struct max98925_priv *max98925 = snd_soc_component_get_drvdata(component);
+ 
+-	switch (params_width(params)) {
++	/* Angler carries 24 valid bits in a pair of 32-bit slots. */
++	switch (of_machine_is_compatible("huawei,angler") ?
++		params_physical_width(params) : params_width(params)) {
+ 	case 16:
+ 		regmap_update_bits(max98925->regmap,
+ 				MAX98925_FORMAT,
+@@ -517,6 +520,13 @@
+ 
+ 	max98925->component = component;
+ 	regmap_write(max98925->regmap, MAX98925_GLOBAL_ENABLE, 0x00);
++	if (of_machine_is_compatible("huawei,angler")) {
++		int ret = regmap_write(max98925->regmap, MAX98925_GAIN,
++				to_i2c_client(component->dev)->addr == 0x34 ? 0x20 : 0);
++
++		if (ret)
++			return ret;
++	}
+ 	/* It's not the default but we need to set DAI_DLY */
+ 	regmap_write(max98925->regmap,
+ 			MAX98925_FORMAT, M98925_DAI_DLY_MASK);
+@@ -524,7 +534,8 @@
+ 	regmap_write(max98925->regmap, MAX98925_DOUT_HIZ_CFG1, 0xFF);
+ 	regmap_write(max98925->regmap, MAX98925_DOUT_HIZ_CFG2, 0xFF);
+ 	regmap_write(max98925->regmap, MAX98925_DOUT_HIZ_CFG3, 0xFF);
+-	regmap_write(max98925->regmap, MAX98925_DOUT_HIZ_CFG4, 0xF0);
++	regmap_write(max98925->regmap, MAX98925_DOUT_HIZ_CFG4,
++		     of_machine_is_compatible("huawei,angler") ? 0xff : 0xf0);
+ 	regmap_write(max98925->regmap, MAX98925_FILTERS, 0xD8);
+ 	regmap_write(max98925->regmap, MAX98925_ALC_CONFIGURATION, 0xF8);
+ 	regmap_write(max98925->regmap, MAX98925_CONFIGURATION, 0xF0);

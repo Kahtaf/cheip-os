@@ -1,0 +1,18 @@
+--- a/sound/soc/codecs/max98925.c
++++ b/sound/soc/codecs/max98925.c
+@@ -609,7 +609,14 @@
+ 		return ret;
+ 	}
+ 
+-	if ((reg != MAX98925_VERSION) && (reg != MAX98925_VERSION1)) {
++	/*
++	 * Angler's paired amplifiers both report 0x8b at register 0xff.
++	 * Stock accepts revisions >= 0x51. Keep the exception local to
++	 * the two verified clients instead of widening the generic match.
++	 */
++	if (reg != MAX98925_VERSION && reg != MAX98925_VERSION1 &&
++	    !(reg == 0x8b && of_machine_is_compatible("huawei,angler") &&
++	      (i2c->addr == 0x31 || i2c->addr == 0x34))) {
+ 		ret = -ENODEV;
+ 		dev_err(&i2c->dev, "Invalid revision (%d 0x%02X)\n",
+ 			ret, reg);

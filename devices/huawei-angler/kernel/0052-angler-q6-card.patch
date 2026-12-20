@@ -1,0 +1,129 @@
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -7,6 +7,12 @@
+ 	  in Qualcomm Technologies SOC-based platforms.
+ 
+ if SND_SOC_QCOM
++
++config SND_SOC_ANGLER
++	tristate "Angler Q6 speaker card"
++	depends on SND_SOC_QDSP6 && I2C
++	select SND_SOC_QCOM_COMMON
++	select SND_SOC_MAX98925
+ 
+ config SND_SOC_LPASS_CPU
+ 	tristate
+--- a/sound/soc/qcom/Makefile
++++ b/sound/soc/qcom/Makefile
+@@ -47,3 +47,4 @@
+ 
+ #DSP lib
+ obj-$(CONFIG_SND_SOC_QDSP6) += qdsp6/
++obj-$(CONFIG_SND_SOC_ANGLER) += angler.o
+--- /dev/null
++++ b/sound/soc/qcom/angler.c
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <sound/soc.h>
++#include <sound/pcm_params.h>
++#include "common.h"
++#include "qdsp6/q6afe.h"
++#include "qdsp6/q6core.h"
++
++static int angler_startup(struct snd_pcm_substream *s)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(s);
++
++	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
++			LPAIF_BIT_CLK, 3072000, SND_SOC_CLOCK_OUT);
++}
++
++static void angler_shutdown(struct snd_pcm_substream *s)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(s);
++
++	snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
++			       LPAIF_BIT_CLK, 0, SND_SOC_CLOCK_OUT);
++}
++
++static const struct snd_soc_ops angler_ops = {
++	.startup = angler_startup,
++	.shutdown = angler_shutdown,
++};
++
++static int angler_fixup(struct snd_soc_pcm_runtime *rtd,
++			struct snd_pcm_hw_params *p)
++{
++	struct snd_interval *rate = hw_param_interval(p, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *ch = hw_param_interval(p, SNDRV_PCM_HW_PARAM_CHANNELS);
++
++	rate->min = rate->max = 48000;
++	ch->min = ch->max = 2;
++	snd_mask_none(hw_param_mask(p, SNDRV_PCM_HW_PARAM_FORMAT));
++	snd_mask_set_format(hw_param_mask(p, SNDRV_PCM_HW_PARAM_FORMAT),
++			    SNDRV_PCM_FORMAT_S24_LE);
++	return 0;
++}
++
++static int angler_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *dai;
++	int i, ret;
++
++	for_each_rtd_codec_dais(rtd, i, dai) {
++		ret = snd_soc_dai_set_sysclk(dai, 1, 12288000, SND_SOC_CLOCK_IN);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int angler_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct snd_soc_card *card;
++	struct snd_soc_dai_link *link;
++	int i, ret;
++
++	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
++	if (!card)
++		return -ENOMEM;
++	card->owner = THIS_MODULE;
++	card->dev = dev;
++	card->driver_name = "angler";
++	ret = qcom_snd_parse_of(card);
++	if (ret)
++		return ret;
++
++	for_each_card_prelinks(card, i, link) {
++		link->playback_only = 1;
++		if (!link->no_pcm)
++			continue;
++		link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
++				SND_SOC_DAIFMT_CBC_CFC;
++		link->init = angler_init;
++		link->ops = &angler_ops;
++		link->be_hw_params_fixup = angler_fixup;
++	}
++	dev_info(dev, "Q6 core readiness result %d\n", q6core_is_adsp_ready());
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret)
++		return dev_err_probe(dev, ret, "speaker card registration failed\n");
++	return 0;
++}
++
++static const struct of_device_id angler_ids[] = {
++	{ .compatible = "huawei,angler-audio" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, angler_ids);
++
++static struct platform_driver angler_driver = {
++	.probe = angler_probe,
++	.driver = { .name = "angler-audio", .of_match_table = angler_ids },
++};
++module_platform_driver(angler_driver);
++MODULE_DESCRIPTION("Angler Q6 and MAX98925 speaker card");
++MODULE_LICENSE("GPL");

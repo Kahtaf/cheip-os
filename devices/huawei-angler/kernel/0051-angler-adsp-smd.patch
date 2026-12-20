@@ -1,0 +1,53 @@
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -9,6 +9,8 @@
+ #include <dt-bindings/clock/qcom,rpmcc.h>
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
++
++#include <dt-bindings/soc/qcom,apr.h>
+ 
+ / {
+ 	interrupt-parent = <&intc>;
+@@ -349,6 +351,41 @@
+ 		ranges = <0 0 0 0xffffffff>;
+ 		compatible = "simple-bus";
+ 
++		remoteproc@fe200000 {
++			compatible = "qcom,msm8994-adsp-pil";
++			reg = <0xfe200000 0x100>;
++			interrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_EDGE_RISING>,
++					      <&adsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
++					      <&adsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
++					      <&adsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
++					      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
++			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>, <&rpmcc RPM_SMD_CE1_CLK>;
++			clock-names = "xo", "ce1";
++			assigned-clocks = <&rpmcc RPM_SMD_CE1_CLK>;
++			assigned-clock-rates = <85710000>;
++			power-domains = <&rpmpd MSM8994_VDDCX>;
++			power-domain-names = "cx";
++			/* Stock PIL uses peripheral_mem. adsp_mem is an ION heap. */
++			memory-region = <&peripheral_region>;
++			qcom,smem-states = <&adsp_smp2p_out 0>;
++			qcom,smem-state-names = "stop";
++
++			smd-edge {
++				interrupts = <GIC_SPI 156 IRQ_TYPE_EDGE_RISING>;
++				label = "lpass";
++				mboxes = <&apcs 8>;
++				qcom,smd-edge = <1>;
++				qcom,remote-pid = <2>;
++
++				apr {
++					compatible = "qcom,apr-v2";
++					qcom,smd-channels = "apr_audio_svc";
++					qcom,domain = <APR_DOMAIN_ADSP>;
++				};
++			};
++		};
++
+ 		intc: interrupt-controller@f9000000 {
+ 			compatible = "qcom,msm-qgic2";
+ 			interrupt-controller;
