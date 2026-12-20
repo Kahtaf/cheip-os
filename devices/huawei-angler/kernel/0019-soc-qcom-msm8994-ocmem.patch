@@ -1,0 +1,234 @@
+From: Cheip OS angler port
+Subject: [PATCH] soc: qcom: allocate MSM8994 graphics memory through OCMEM
+
+Use the measured 8-port, 32-macro interleaved profile. Angler selects
+MSM_OCMEM_LOCAL_POWER_CTRL. Follow the graphics allocation order in
+android-msm-angler-3.10 drivers/soc/qcom/ocmem_{sched,core}.c, including
+the per-bank transition and four-byte register stride. Keep region 3
+untouched. Never fall back to MPU writes if SCM is unavailable.
+
+--- a/drivers/soc/qcom/ocmem.c
++++ b/drivers/soc/qcom/ocmem.c
+@@ -47,6 +47,7 @@
+ };
+ 
+ struct ocmem_config {
++	bool msm8994;
+ 	uint8_t num_regions;
+ 	unsigned long macro_size;
+ };
+@@ -183,6 +184,78 @@
+ 	update_ocmem(ocmem);
+ }
+ 
++/* Angler uses local power control. Registers are 32 bits apart. The
++ * graphics partition ends before region 3, which belongs to video.
++ */
++#define GFX_BYTES	(SZ_1M + SZ_512K)
++#define GFX_CTL(r)	(0x3c + 4 * (r))
++
++static int gfx_state(struct ocmem *ocmem, u32 expected)
++{
++	unsigned int r;
++
++	for (r = 0; r < 3; r++) {
++		u32 state = ocmem_read(ocmem, GFX_CTL(r));
++
++		if (state != expected)
++			return dev_err_probe(ocmem->dev, -EIO,
++					     "region %u state %08x expected %08x\n",
++					     r, state, expected);
++	}
++	return 0;
++}
++
++static int gfx_power(struct ocmem *ocmem, bool on)
++{
++	unsigned int r, shift;
++	u32 state, target, mask;
++
++	for (r = 0; r < 3; r++) {
++		state = ocmem_read(ocmem, GFX_CTL(r));
++		if (on && state != 0x4444)
++			return -EBUSY;
++		/* Only reverse known OFF, retention or ON states on unwind. */
++		for (shift = 0; shift < 16; shift += 4) {
++			u32 bank = (state >> shift) & 15;
++
++			if (bank != CLK_OFF && bank != CORE_ON &&
++			    bank != (CORE_ON | CLK_OFF))
++				return -EIO;
++		}
++		if (state & 0xffff0000)
++			return -EIO;
++		for (shift = 0; shift < 16; shift += 4) {
++			mask = 0xf << shift;
++			if (on) {
++				/* The stock sequence first powers the core with
++				 * its clock gated, then removes CLK_OFF.
++				 */
++				state |= CORE_ON << shift;
++				ocmem_write(ocmem, GFX_CTL(r), state);
++				if (ocmem_read(ocmem, GFX_CTL(r)) != state)
++					return -EIO;
++			}
++			target = (state & ~mask) | ((on ? CORE_ON : CLK_OFF) << shift);
++			if (target == state)
++				continue;
++			ocmem_write(ocmem, GFX_CTL(r), target);
++			state = ocmem_read(ocmem, GFX_CTL(r));
++			if (state != target)
++				return -EIO;
++		}
++	}
++	return gfx_state(ocmem, on ? 0x2222 : 0x4444);
++}
++
++static int gfx_release(struct ocmem *ocmem)
++{
++	int ret = qcom_scm_ocmem_unlock(QCOM_SCM_OCMEM_GRAPHICS_ID, 0, GFX_BYTES);
++
++	if (ret)
++		return ret;
++	return gfx_power(ocmem, false);
++}
++
+ struct ocmem *of_get_ocmem(struct device *dev)
+ {
+ 	struct platform_device *pdev;
+@@ -207,6 +280,7 @@
+ 		put_device(&pdev->dev);
+ 		return ERR_PTR(-ENODEV);
+ 	}
++	put_device(&pdev->dev);
+ 	return ocmem;
+ }
+ EXPORT_SYMBOL_GPL(of_get_ocmem);
+@@ -235,6 +309,33 @@
+ 	buf->offset = 0;
+ 	buf->addr = device_address(ocmem, client, buf->offset);
+ 	buf->len = size;
++
++	if (ocmem->config->msm8994) {
++		if (size != GFX_BYTES) {
++			ret = -EINVAL;
++			goto err_unlock;
++		}
++		ret = gfx_state(ocmem, 0x4444);
++		if (ret)
++			goto err_unlock;
++		ret = qcom_scm_ocmem_lock(QCOM_SCM_OCMEM_GRAPHICS_ID,
++					  0, GFX_BYTES, WIDE_MODE);
++		if (ret) {
++			dev_err(ocmem->dev, "graphics lock failed: %d\n", ret);
++			goto err_unlock;
++		}
++		ret = gfx_power(ocmem, true);
++		if (ret) {
++			dev_err(ocmem->dev, "graphics power failed: %d\n", ret);
++			if (gfx_release(ocmem)) {
++				dev_err(ocmem->dev, "GMEM cleanup failed, blocking reuse\n");
++				return ERR_PTR(-EIO);
++			}
++			goto err_unlock;
++		}
++		dev_info(ocmem->dev, "Loaded GMEM offset 0 length 1572864 regions 0-2 wide\n");
++		return_ptr(buf);
++	}
+ 
+ 	update_range(ocmem, buf, CORE_ON, WIDE_MODE);
+ 
+@@ -271,6 +372,15 @@
+ 	if (WARN_ON(client != OCMEM_GRAPHICS))
+ 		return;
+ 
++	if (ocmem->config->msm8994) {
++		if (gfx_release(ocmem)) {
++			dev_err(ocmem->dev, "GMEM release failed, blocking reuse\n");
++			kfree(buf);
++			return;
++		}
++		goto released;
++	}
++
+ 	update_range(ocmem, buf, CLK_OFF, MODE_DEFAULT);
+ 
+ 	if (qcom_scm_ocmem_lock_available()) {
+@@ -285,6 +395,7 @@
+ 		ocmem_write(ocmem, OCMEM_REG_GFX_MPU_END, 0x0);
+ 	}
+ 
++released:
+ 	kfree(buf);
+ 
+ 	clear_bit_unlock(BIT(client), &ocmem->active_allocations);
+@@ -308,7 +419,11 @@
+ 	ocmem->dev = dev;
+ 	ocmem->config = device_get_match_data(dev);
+ 
+-	ocmem->core_clk = devm_clk_get(dev, "core");
++	/* On MSM8994 the RPM clock driver holds OCMEMGX at handoff.
++	 * A direct core vote would overwrite the shared interconnect vote.
++	 */
++	if (!ocmem->config->msm8994)
++		ocmem->core_clk = devm_clk_get(dev, "core");
+ 	if (IS_ERR(ocmem->core_clk))
+ 		return dev_err_probe(dev, PTR_ERR(ocmem->core_clk),
+ 				     "Unable to get core clock\n");
+@@ -331,7 +446,17 @@
+ 	}
+ 
+ 	/* The core clock is synchronous with graphics */
+-	WARN_ON(clk_set_rate(ocmem->core_clk, 1000) < 0);
++	if (ocmem->config->msm8994) {
++		if (!dev->pm_domain || !ocmem->iface_clk || resource_size(ocmem->memory) != SZ_2M ||
++		    !qcom_scm_restore_sec_cfg_available() ||
++		    !qcom_scm_ocmem_lock_available() || !qcom_scm_ocmem_unlock_available())
++			return -ENODEV;
++		if (!devm_request_mem_region(dev, ocmem->memory->start, GFX_BYTES,
++					     "msm8994-graphics"))
++			return -EBUSY;
++	} else {
++		WARN_ON(clk_set_rate(ocmem->core_clk, 1000) < 0);
++	}
+ 
+ 	ret = clk_prepare_enable(ocmem->core_clk);
+ 	if (ret)
+@@ -353,12 +478,22 @@
+ 	}
+ 
+ 	reg = ocmem_read(ocmem, OCMEM_REG_HW_VERSION);
++	if (ocmem->config->msm8994 && reg != 0x10060000) {
++		dev_err(dev, "unexpected OCMEM version %08lx\n", reg);
++		ret = -ENODEV;
++		goto err_clk_disable;
++	}
+ 	dev_dbg(dev, "OCMEM hardware version: %lu.%lu.%lu\n",
+ 		OCMEM_HW_VERSION_MAJOR(reg),
+ 		OCMEM_HW_VERSION_MINOR(reg),
+ 		OCMEM_HW_VERSION_STEP(reg));
+ 
+ 	reg = ocmem_read(ocmem, OCMEM_REG_HW_PROFILE);
++	if (ocmem->config->msm8994 && reg != 0x00022008) {
++		dev_err(dev, "unexpected OCMEM profile %08lx\n", reg);
++		ret = -ENODEV;
++		goto err_clk_disable;
++	}
+ 	ocmem->num_ports = OCMEM_HW_PROFILE_NUM_PORTS(reg);
+ 	ocmem->num_macros = OCMEM_HW_PROFILE_NUM_MACROS(reg);
+ 	ocmem->interleaved = !!(reg & OCMEM_HW_PROFILE_INTERLEAVING);
+@@ -429,7 +564,14 @@
+ 	.macro_size = SZ_128K,
+ };
+ 
++static const struct ocmem_config ocmem_8994_config = {
++	.msm8994 = true,
++	.num_regions = 4,
++	.macro_size = SZ_128K,
++};
++
+ static const struct of_device_id ocmem_of_match[] = {
++	{ .compatible = "qcom,msm8994-ocmem", .data = &ocmem_8994_config },
+ 	{ .compatible = "qcom,msm8226-ocmem", .data = &ocmem_8226_config },
+ 	{ .compatible = "qcom,msm8974-ocmem", .data = &ocmem_8974_config },
+ 	{ }
