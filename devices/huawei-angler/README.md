@@ -54,8 +54,9 @@ The way back: flash a factory image from Google (`flash-all`).
 ## Known issues
 
 - `files/rootfs-init` is bring-up code: it opens a root shell on the USB
-  serial port without a password and resets the phone after 30 minutes
-  (charging is new). Remove both before daily use.
+  serial port without a password. Remove it before daily use. For
+  unattended tests, `/etc/angler-limit` (seconds of uptime) makes the phone
+  reboot itself.
 - A reboot from the running system takes 4-6 minutes to reach fastboot.
 - Wi-Fi: no `clm_blob` exists for this chip in linux-firmware, so the
   firmware may offer fewer channels; no SAR or country tables from Android.

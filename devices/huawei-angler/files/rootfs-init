@@ -126,7 +126,6 @@ done ) &
 mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
 
-# No charger driver yet: don't run forever. /tmp/stay keeps it up.
 # ---- A53 cluster to 1555.2 MHz (cpuclk/, verified on this phone) ----
 # Waits for the RPM power domains to sync, holds the MX vote the stock kernel
 # takes above 768 MHz and, above 960 MHz, loads the S8 helper that raises the
@@ -145,8 +144,11 @@ log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
   sh ./probe.sh 2>/dev/null | grep nominal
 ) > /var/log/angler-cpufreq.log 2>&1 &
 
-( LIMIT=1800; while sleep 30; do
-	[ "$(cut -d. -f1 /proc/uptime)" -ge $LIMIT ] && [ ! -e /tmp/stay ] && { log "time limit, rebooting"; reboot; }
+# Optional time limit for unattended tests: /etc/angler-limit holds seconds
+# of uptime after which the phone reboots (/tmp/stay cancels it).
+LIMIT=$(cat /etc/angler-limit 2>/dev/null)
+[ -n "$LIMIT" ] && ( while sleep 30; do
+	[ "$(cut -d. -f1 /proc/uptime)" -ge "$LIMIT" ] && [ ! -e /tmp/stay ] && { log "time limit, rebooting"; reboot; }
 done ) &
 log "handing over to OpenRC (/sbin/init)"
 exec /sbin/init
