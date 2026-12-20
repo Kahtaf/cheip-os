@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+mkdir /tmp/angler-gpu
+trap 'echo "gpu-check exit=$?"' EXIT
+test -c /dev/watchdog
+pidof watchdog >/dev/null
+test "$(cat /sys/class/udc/*/state)" = configured
+test ! -d /sys/module/msm
+test ! -d /sys/module/msm8994_gpu_power
+test -d /sys/fs/pstore
+grep -q ' /sys/fs/pstore pstore ' /proc/mounts
+# Keep resetting independent of both the terminal and a stuck probe.
+setsid sh -c 'sleep 45; exec /sbin/wdreboot' </dev/null >/dev/null 2>&1 &
+for n in $(seq 1 50); do
+	[ "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced 2>/dev/null)" = 1 ] && break
+	sleep 0.1
+done
+test "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced)" = 1
+echo "angler-gpu begin" >/dev/kmsg
+for mod in drm_display_helper drm_exec gpu-sched mdt_loader msm8994-gpu-power ocmem msm; do
+	echo "loading $mod"
+	insmod "/lib/$mod.ko"
+	case $mod in
+	msm8994-gpu-power) marker='Oxili ready 180 MHz' ;;
+	ocmem) marker='8 ports, 4 regions, 32 macros, interleaved' ;;
+	msm) marker='Adreno A430.1 ready' ;;
+	*) continue ;;
+	esac
+	for n in $(seq 1 50); do
+		dmesg | grep -Fq "$marker" && break
+		sleep 0.1
+	done
+	dmesg | grep -Fq "$marker" || { cat /sys/kernel/debug/devices_deferred; exit 1; }
+done
+test "$(cat /sys/class/udc/*/state)" = configured
+test -c /dev/dri/renderD128
+/bin/ring

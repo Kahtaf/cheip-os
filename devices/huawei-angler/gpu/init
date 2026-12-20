@@ -1,0 +1,78 @@
+#!/bin/busybox sh
+# Disposable USB ACM and watchdog image. No userdata or display writes.
+/bin/busybox mkdir -p /bin /sbin /usr/bin /usr/sbin /proc /sys /dev /tmp /run /www
+/bin/busybox --install -s
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+LOG=/www/log.txt
+log() { echo "[cheip-test] $*" | tee -a $LOG > /dev/kmsg; }
+
+log "init started, $(cat /proc/uptime)"
+
+# ---- PMIC watchdog (qcom,pm8916-wdt): pet it; stopping the pets is our reboot ----
+# Mainline's PS_HOLD restart does not reset angler, so "reboot" is: stop the
+# petting daemon, re-arm with a 2 s timeout and let the PMIC warm-reset the phone.
+cat > /sbin/wdreboot <<'EOS'
+#!/bin/sh
+echo "[cheip-test] wdreboot: resetting through the PMIC watchdog" > /dev/kmsg
+sync
+killall watchdog 2>/dev/null; sleep 1
+exec watchdog -F -T 2 -t 120 /dev/watchdog
+EOS
+chmod +x /sbin/wdreboot
+rm -f /sbin/reboot; ln -s /sbin/wdreboot /sbin/reboot
+if [ -e /dev/watchdog ]; then
+	watchdog -T 30 -t 5 /dev/watchdog && log "watchdog: petting /dev/watchdog (30 s)"
+else
+	log "watchdog: no /dev/watchdog"
+fi
+
+# ---- USB gadget: CDC ECM (works on macOS without drivers) ----
+udc=""
+for i in $(seq 1 30); do
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$udc" ] && break
+	sleep 1
+done
+log "udc: ${udc:-none}"
+
+if [ -n "$udc" ]; then
+	G=/sys/kernel/config/usb_gadget/g1
+	mkdir -p $G
+	echo 0x18d1 > $G/idVendor
+	echo 0xd001 > $G/idProduct
+	mkdir -p $G/strings/0x409
+	echo "Cheip test" > $G/strings/0x409/manufacturer
+	echo "Nexus 6P angler test boot" > $G/strings/0x409/product
+	mkdir -p $G/functions/ecm.usb0
+	mkdir -p $G/configs/c.1/strings/0x409
+	echo "ECM" > $G/configs/c.1/strings/0x409/configuration
+	ln -s $G/functions/ecm.usb0 $G/configs/c.1/
+	# Serial shell for the Mac (/dev/cu.usbmodem*): needs no IP setup or sudo there.
+	mkdir -p $G/functions/acm.GS0
+	ln -s $G/functions/acm.GS0 $G/configs/c.1/
+	echo "$udc" > $G/UDC && log "gadget bound to $udc" || log "gadget bind FAILED"
+
+fi
+( while true; do
+	# A read/eval loop, not an interactive sh: ash's line editing sends ESC[6n
+	# at every prompt and blocks until the terminal answers. phone.py drives it.
+	[ -e /dev/ttyGS0 ] && setsid sh -c 'stty -F /dev/ttyGS0 raw -echo; exec < /dev/ttyGS0 > /dev/ttyGS0 2>&1; while IFS= read -r l; do eval "$l"; done'
+	sleep 1
+done ) &
+mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
+
+LIMIT=240
+log "up; auto-reset at $LIMIT s uptime"
+while true; do
+	up=$(cut -d. -f1 /proc/uptime)
+	[ "$up" -ge "$LIMIT" ] && { log "time limit, resetting"; wdreboot; }
+	sleep 10
+done
