@@ -37,6 +37,9 @@ for m in angler_mx angler_s8; do
 	llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT/$m.ko"
 	cp "$OUT/$m.ko" "$R/ui/"
 done
+# First installs need the display kicker and CPU clock check on userdata.
+gcc -static -O2 -o "$OUT/mem" "$D/files/mem.c"
+gcc -static -O2 -o "$OUT/cyc" "$D/cpuclk/cyc.c"
 gcc -Wall -Wextra -Werror -O2 "$D/gpu/gles.c" -o "$R/ui/gles" \
 	$(pkg-config --cflags --libs libdrm gbm egl glesv2)
 cp /bin/busybox.static "$R/bin/busybox"

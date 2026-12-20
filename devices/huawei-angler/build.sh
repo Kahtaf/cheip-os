@@ -5,7 +5,8 @@
 #   docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh devices/huawei-angler/build.sh
 # Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc,
 # angler_mx.ko, angler_s8.ko.
-# GPU_UI=1 builds VN2 rootfs images with the A430 enabled and a CPU fallback.
+# Default VN2 rootfs boots use the A430 with software fallback.
+# GPU_UI=0 selects the CPU recovery build for the original board list.
 # GPU_TEST=1 builds only the RAM-bootable board 8023 render test.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +20,11 @@ CMDLINE=${CMDLINE:-console=tty0 nr_cpus=4 lk2nd.angler-smp clk_ignore_unused pd_
 apk add --no-cache build-base bison flex clang lld llvm elfutils-dev openssl-dev \
 	perl python3 linux-headers findutils bash bc cpio xz gzip dtc busybox-static wireless-regdb curl >/dev/null
 GPU_TEST=${GPU_TEST:-0}
-GPU_UI=${GPU_UI:-0}
+if [ "$GPU_TEST" = 1 ]; then
+	GPU_UI=${GPU_UI:-0}
+else
+	GPU_UI=${GPU_UI:-1}
+fi
 case "$GPU_TEST:$GPU_UI" in
 	0:0) gpu=0 ;;
 	1:0|0:1) gpu=1 ;;

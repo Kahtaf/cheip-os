@@ -7,11 +7,11 @@ On one ANGLER-VN2, the [DRM test](README.md) completed CP_ME_INIT, CP_NOP and CP
 Use an arm64 Docker host and run from the checkout root.
 
 ~~~sh
-docker run --rm -v "$PWD":/src -w /src -e GPU_UI=1 -e OUT=/src/devices/huawei-angler/out/gpu-ui \
+docker run --rm -v "$PWD":/src -w /src -e OUT=/src/devices/huawei-angler/out/gpu-ui \
     alpine:3.22 sh devices/huawei-angler/build.sh
 ~~~
 
-This profile applies patches 0001 through 0023, 0030 through 0035 and 0040 through 0041 for board 8023. It includes the PM8994 RTC, PMI8994 vibrator and RGB indicator, BCM4358 Bluetooth with the ROM fallback and the [stage 1 camera ID diagnostic](../camera-stage1.md). The three camera modules are in /angler-gpu/camera for manual loading after USB is ready. The build excludes CAMSS streaming and ADSP audio experiments. The signed regulatory database and Wi-Fi firmware remain in the image. The normal build without GPU_UI stays available.
+This profile applies patches 0001 through 0023, 0030 through 0035 and 0040 through 0041 for board 8023. It includes the PM8994 RTC, PMI8994 vibrator and RGB indicator, BCM4358 Bluetooth with the ROM fallback and the [stage 1 camera ID diagnostic](../camera-stage1.md). The three camera modules are in /angler-gpu/camera for manual loading after USB is ready. The build excludes CAMSS streaming and ADSP audio experiments. The signed regulatory database and Wi-Fi firmware remain in the image. This is the default build. Set GPU_UI=0 for the software-only recovery image. Set GPU_TEST=1 for the standalone DRM command test.
 
 Use the installed [Angler rootfs](../README.md) with the updated /init and /usr/local/sbin/angler-rtc for wall clock restore and save, the A53 CPU hook, current cheip-session, scale factor 2 and USB shell. Mesa must supply freedreno for A4xx and KMSRO. On postmarketOS edge the package set is `mesa-dri-gallium mesa-egl mesa-gbm mesa-gles libdrm mesa-utils`. The cached rootfs already includes these. The shell uses Slint's LinuxKMS backend directly.
 
@@ -39,4 +39,4 @@ Require both readbacks, the same shell PID with DRM master on card0, an open ren
 
 ## Fallback
 
-[Startup](ui-start) gates GL through a temporary bind mount of the installed session. Missing dependencies, a failed probe or a 40-second deadline select linuxkms-software. The existing session handles repeated short-lived crashes. The file /etc/angler-gpu-off skips the GPU on future boots, as does /var/lib/cheip/gpu-ui-off. A kernel hang or an unresponsive GL client can still require a watchdog reset. Use the regular CPU image for recovery. Preserve pstore before another experiment.
+[Startup](ui-start) gates GL through a temporary bind mount of the installed session. Missing dependencies, a failed probe or a 40-second deadline select linuxkms-software. The existing session handles repeated short-lived crashes. The file /etc/angler-gpu-off skips the GPU on future boots, as does /var/lib/cheip/gpu-ui-off. A kernel hang or an unresponsive GL client can still require a watchdog reset. Use the GPU_UI=0 image for recovery. Preserve pstore before another experiment.
