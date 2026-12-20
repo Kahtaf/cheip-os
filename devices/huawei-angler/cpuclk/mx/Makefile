@@ -1,1 +1,1 @@
-obj-m := angler_mx.o
+obj-m := angler_mx.o angler_s8.o

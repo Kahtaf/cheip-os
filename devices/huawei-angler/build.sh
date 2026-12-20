@@ -3,7 +3,8 @@
 # from userdata. Runs on aarch64 Alpine (a container is fine; the kernel tree
 # needs a case-sensitive filesystem):
 #   docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh devices/huawei-angler/build.sh
-# Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc.
+# Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc,
+# angler_mx.ko, angler_s8.ko.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-$HERE/out}
@@ -27,6 +28,12 @@ wget -q -O .config $PMA/config-postmarketos-qcom-msm8994.aarch64
 MK="make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld"
 $MK olddefconfig >/dev/null
 $MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb
+# The A53 clock helpers (cpuclk/mx) are built against this exact kernel.
+$MK modules_prepare >/dev/null
+cp vmlinux.symvers Module.symvers
+rm -rf "$W/mx"; cp -r "$HERE/cpuclk/mx" "$W/mx"
+$MK M="$W/mx" modules
+for m in angler_mx angler_s8; do llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT/$m.ko"; done
 
 # The angler bootloader picks an appended DTB by qcom,board-id. Mainline only
 # carries 8026; the stock kernel ships 8001 and 8019-8026, and no

@@ -11,7 +11,7 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Display | simpledrm on the bootloader's framebuffer: 720x1280 XRGB8888, scaled 2x to the panel by the MDP pipes, refreshed at 60 Hz by `files/rootfs-init` |
 | Touch | Synaptics S3718AR over RMI4 (`kernel/0006`) |
 | Charging, battery | PMI8994 SMBCHG and fuel gauge (`kernel/0008`-`0010`), conservative limits: 4.2 V, 1 A |
-| CPU | four A53 cores (lk2nd patch in `lk2nd/`), 960 MHz (`cpuclk/`) |
+| CPU | four A53 cores (lk2nd patch in `lk2nd/`), 1555.2 MHz, the stock maximum (`cpuclk/`) |
 | Wi-Fi | BCM4358 on PCIe RC1 (`kernel/0011`-`0015`, brcmfmac): scans 2.4 and 5 GHz; joining a network not tested yet |
 | Power key, USB | USB gadget: network and a serial console |
 | Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
@@ -37,8 +37,8 @@ computer and a USB cable. Everything on the phone is erased.
 2. Make a Cheip OS rootfs (postmarketOS edge for huawei-angler with the
    Cheip OS packages) as an ext4 image. Add to it: `files/rootfs-init` as
    `/init`, `out/mem` and `out/cyc` in `/usr/local/bin`, `cpuclk/setfreq.sh`,
-   `probe.sh`, `stress.sh` and the `angler_mx.ko` built by `cpuclk/mx/build.sh`
-   in `/usr/local/lib/angler`, `SLINT_SCALE_FACTOR=2` in
+   `probe.sh`, `stress.sh`, `out/angler_mx.ko` and `out/angler_s8.ko` in
+   `/usr/local/lib/angler`, `SLINT_SCALE_FACTOR=2` in
    `/var/lib/cheip/shell.env`, and an fstab line for `/dev/mmcblk1p44`.
    Alpine edge moved `udevd` to `/usr/bin`: link it as `/sbin/udevd` or udev
    never starts and the touchscreen is ignored.
@@ -60,7 +60,10 @@ The way back: flash a factory image from Google (`flash-all`).
 - Wi-Fi: no `clm_blob` exists for this chip in linux-firmware, so the
   firmware may offer fewer channels; no SAR or country tables from Android.
   PCIe keeps S4, L12 and L28 on, which costs idle power.
-- The CPU renderer is still slow at 960 MHz: the real fix is the msm DRM
+- There is no thermal governor and no CPU temperature reading: the A53
+  cores run at 1555.2 MHz all the time (`echo 960 > /etc/angler-mhz` for
+  less, `touch /etc/angler-768` to stay at the boot clock).
+- The CPU renderer is still slow: the real fix is the msm DRM
   driver for this panel (MDP5, dual DSI, s6e3ha3) and freedreno for the a430.
 
 ## Next
@@ -68,4 +71,4 @@ The way back: flash a factory image from Google (`flash-all`).
 1. Boot without a computer: lk2nd in `boot`, the Cheip OS boot image after it.
 2. Panel driver and GPU, then brightness.
 3. Wi-Fi: join a network, suspend; then audio, modem.
-4. The A53 cluster above 960 MHz (needs the S8 rail raised), the A57 cluster.
+4. The A57 cluster (its PLL does not lock yet), cpufreq instead of a fixed clock.

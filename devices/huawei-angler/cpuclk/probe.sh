@@ -185,3 +185,18 @@ else
 fi
 [ "$s8" -ge 700000 ] && [ "$s8" -le 1180000 ] || die 'S8 outside APC0 limits'
 [ "$khz" -gt 0 ] && [ "$matched" = 1 ] || die 'clock or CPR map unresolved'
+
+# Use the module for secure mux access. A separate, opt-in read of only
+# the CCI PLL handoff words works even if the module rejected the handoff.
+if [ -r /sys/module/angler_s8/parameters/cci_khz ]; then
+    cci_rate=$(cat /sys/module/angler_s8/parameters/cci_khz) || die 'CCI readback changed'
+    echo "CCI verified by angler_s8: $cci_rate kHz"
+fi
+if [ "${1-}" = --cci-pll ]; then
+    # msm8994.dtsi:2259,2264 and clock-alpha-pll.c:29-39,446-455.
+    word CCI.MODE 0xf9011000
+    word CCI.L_VAL 0xf9011004
+    word CCI.ALPHA_HI 0xf901100c
+    word CCI.ALPHA_LO 0xf9011008
+    word CCI.USER_CTL 0xf9011010
+fi

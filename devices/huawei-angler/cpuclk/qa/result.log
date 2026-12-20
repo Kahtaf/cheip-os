@@ -1,0 +1,92 @@
+A53.MUX              0xf900d054 = 0x80000004
+PLL0.MODE            0xf9015000 = 0x80000007
+PLL0.L_VAL           0xf9015004 = 0x00000050
+PLL0.ALPHA           0xf9015008 = 0x00000000
+PLL0.USER_CTL        0xf9015010 = 0x0000011f
+PLL0.CONFIG_CTL      0xf9015014 = 0x004d6968
+PLL0.STATUS          0xf901501c = 0x00000000
+PLL0.TEST_CTL_LO     0xf9015020 = 0x80000000
+PLL0.TEST_CTL_HI     0xf9015024 = 0x00000001
+PLL0 integer VCO=1536000 kHz, MAIN divisor=2, lock=1
+PLL1.MODE            0xf9015040 = 0x41000000
+PLL1.L_VAL           0xf9015044 = 0x00000000
+PLL1.ALPHA           0xf9015048 = 0x00000000
+PLL1.USER_CTL        0xf9015050 = 0x00000008
+PLL1.CONFIG_CTL      0xf9015054 = 0x004d6968
+PLL1.STATUS          0xf901505c = 0x00000000
+PLL1.TEST_CTL_LO     0xf9015060 = 0x80000000
+PLL1.TEST_CTL_HI     0xf9015064 = 0x00000001
+PLL1 integer VCO=0 kHz, MAIN divisor=1, lock=0
+HF=0 LF=2 A53 nominal=768.000 MHz
+PTE.raw              0xfc4b80b0 = 0x8c5a08b0
+A53 clock table=bin0-v0 (fixed), CPR speed=wildcard PVS=0
+CPR.rev.row62_hi     0xfc4bc1f4 = 0x0014001b
+CPR.sel.row140_hi    0xfc4bc464 = 0x11109ce7
+CPR.pri.row138_lo    0xfc4bc450 = 0x6a62aa62
+CPR revision=4 redundancy_selector=0 RO=0 initial_fields=34,34,41,42
+CPR anchors (uV) 780000 855000 885000 1125000
+ 384000 kHz  corner= 3  S8_open_loop= 855000 uV
+ 460800 kHz  corner= 4  S8_open_loop= 855000 uV
+ 600000 kHz  corner= 5  S8_open_loop= 870000 uV
+ 672000 kHz  corner= 6  S8_open_loop= 880000 uV
+ 768000 kHz  corner= 7  S8_open_loop= 885000 uV
+ 864000 kHz  corner= 8  S8_open_loop= 915000 uV
+ 960000 kHz  corner= 9  S8_open_loop= 945000 uV
+1248000 kHz  corner=10  S8_open_loop=1035000 uV
+1344000 kHz  corner=11  S8_open_loop=1065000 uV
+1478400 kHz  corner=12  S8_open_loop=1105000 uV
+1555200 kHz  corner=13  S8_open_loop=1125000 uV
+SAW.VERSION          0xf9065fd0 = 0x30000000
+SAW.ID               0xf9065004 = 0x2010086f
+SAW.PMIC_STS         0xf9065014 = 0x00000000
+SAW.VCTL             0xf906501c = 0x00000000
+SAW.AVS_CTL          0xf9065020 = 0x00000000
+SAW.PMIC_DATA3       0xf906504c = 0x00000000
+PM8994 S8 TYPE       2904: 1c
+PM8994 S8 SUBTYPE    2905: 09
+PM8994 S8 RANGE      2940: 00
+PM8994 S8 VSET       2941: b8
+PM8994 S8 MODE       2945: 40
+PM8994 S8 STEP_CTRL  2961: 82
+S8 programmed=1000000 uV, SAW last code=0x00, state=0
+SAW idle, no recorded port-0 code. Using S8 VSET.
+BLOCKED: MX_AO 6 hold and SCM MEM-ACC check required
+WRITE 0xf9015044 <- 0x0000005a
+WRITE 0xf9015044 <- 0x00000064
+REFUSED: readback failure 0xf9015040, stop and reset
+Verified 864000 kHz
+Verified 768000 kHz
+Verified 960000 kHz
+Verified 768000 kHz
+S8 1000000 -> 1035000 uV (VSET 0xbf), wait for slew and verify
+RMW 0xf900d054 mask=0x18 value=0x08
+Verified 1248000 kHz
+Verified 960000 kHz
+Verified 768000 kHz
+S8 1000000 -> 1065000 uV (VSET 0xc5), wait for slew and verify
+RMW 0xf900d054 mask=0x18 value=0x08
+Verified 1344000 kHz
+Verified 960000 kHz
+Verified 768000 kHz
+S8 1000000 -> 1105000 uV (VSET 0xcd), wait for slew and verify
+RMW 0xf900d054 mask=0x18 value=0x08
+Verified 1478400 kHz
+Verified 960000 kHz
+Verified 768000 kHz
+S8 1000000 -> 1125000 uV (VSET 0xd1), wait for slew and verify
+RMW 0xf900d054 mask=0x18 value=0x08
+Verified 1555200 kHz
+Verified 960000 kHz
+Verified 768000 kHz
+Failure, verified 768 MHz. Leave rails and spare alone until reset.
+REFUSED: S8 VSET changed
+Failure, verified 768 MHz. Leave rails and spare alone until reset.
+rpmpd sync timed out
+A53 at 768 MHz. Reset before retry.
+Verified 960000 kHz
+insmod ./angler_s8.ko
+Verified 1248000 kHz
+A53 at 768 MHz. Reset before retry.
+REFUSED: readback failure 0xf9015040, stop and reset
+REFUSED: readback failure 0xf9065020, stop and reset
+PASS

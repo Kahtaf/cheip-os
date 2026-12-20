@@ -127,17 +127,21 @@ mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
 
 # No charger driver yet: don't run forever. /tmp/stay keeps it up.
-# ---- A53 cluster to 960 MHz (cpuclk/, verified on this phone) ----
+# ---- A53 cluster to 1555.2 MHz (cpuclk/, verified on this phone) ----
 # Waits for the RPM power domains to sync, holds the MX vote the stock kernel
-# takes above 768 MHz, then switches to PLL1. setfreq.sh checks the boot
-# state first and leaves 768 MHz on any mismatch. Opt out: touch /etc/angler-768
-( d=/usr/local/lib/angler; f=$(cat /etc/angler-mhz 2>/dev/null || echo 960)
+# takes above 768 MHz and, above 960 MHz, loads the S8 helper that raises the
+# A53 rail, then switches to PLL1. setfreq.sh checks the boot state first and
+# leaves 768 MHz on any mismatch. /etc/angler-mhz picks another rate from the
+# table (768 864 960 1248 1344 1478.4 1555.2). Opt out: touch /etc/angler-768
+( d=/usr/local/lib/angler; f=$(cat /etc/angler-mhz 2>/dev/null || echo 1555.2)
   [ -e /etc/angler-768 ] && { echo "opted out"; exit 0; }
   for i in $(seq 1 120); do
 	[ "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced 2>/dev/null)" = 1 ] && break; sleep 1
   done
   echo "rpmpd synced after ${i}s, target $f MHz"
-  insmod $d/angler_mx.ko && cd $d && /usr/bin/taskset -c 0 sh ./setfreq.sh "$f" 2>&1 | tail -3
+  insmod $d/angler_mx.ko || exit 1
+  case $f in 768|864|960) ;; *) insmod $d/angler_s8.ko || exit 1 ;; esac
+  cd $d && /usr/bin/taskset -c 0 sh ./setfreq.sh "$f" 2>&1 | tail -3
   sh ./probe.sh 2>/dev/null | grep nominal
 ) > /var/log/angler-cpufreq.log 2>&1 &
 

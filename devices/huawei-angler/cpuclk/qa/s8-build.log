@@ -1,0 +1,16 @@
+make[1]: Entering directory '/tmp/mod'
+  CC [M]  angler_mx.o
+  CC [M]  angler_s8.o
+  MODPOST Module.symvers
+  CC [M]  angler_mx.mod.o
+  CC [M]  .module-common.o
+  LD [M]  angler_mx.ko
+  CC [M]  angler_s8.mod.o
+  LD [M]  angler_s8.ko
+make[1]: Leaving directory '/tmp/mod'
+[    69] vermagic=6.16.0 SMP preempt mod_unload aarch64
+[    66] vermagic=6.16.0 SMP preempt mod_unload aarch64
+f4e7e6260802db769dac8cf7eb93bc3572369a400a9178ee4e9ad87c6e5922cb  .config
+719f0014734bb0b2c1f1a39f6c9db731f588748476086ac21186c77a53f34224  /work/linux-6.16/arch/arm64/boot/Image.gz
+646e3138817146eb7b5d4cf87ede621101de81380ff8bad94ddd1e025e205189  /mx/angler_mx.ko
+9c7387918e0f1480058d1c367ac1778d09bcb561be50fe40938e11fe86fa2447  /mx/angler_s8.ko

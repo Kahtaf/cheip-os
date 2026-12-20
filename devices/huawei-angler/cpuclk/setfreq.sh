@@ -1,19 +1,24 @@
 #!/bin/sh
-# One measured VN2 boot. PLL0 stays locked. No regulator or cluster-1 writes.
+# One measured VN2 boot. PLL0 stays locked. Only angler_s8 may change VSET. No cluster-1 writes.
 set -eu
 dry=0
 if [ "${1-}" = -n ]; then dry=1; shift; fi
-usage() { echo "usage: sh $0 [-n] 768|864|960" >&2; exit 2; }
+usage() { echo "usage: sh $0 [-n] 768|864|960|1248|1344|1478.4|1555.2" >&2; exit 2; }
 [ "$#" -eq 1 ] || usage
 case "$1" in
     768) target=768000; mult=80;;
     864) target=864000; mult=90;;
     960) target=960000; mult=100;;
+    1248) target=1248000; mult=65;;
+    1344) target=1344000; mult=70;;
+    1478.4) target=1478400; mult=77;;
+    1555.2) target=1555200; mult=81;;
     *) usage;;
 esac
 here=$(dirname "$0")
 guard=/sys/module/angler_mx/parameters/corner
-lockdir=/run/angler-a53-clock.lock
+s8dir=/sys/module/angler_s8/parameters
+lockdir=/dev/.angler-a53-clock.lock
 if [ "$dry" = 0 ]; then
     mkdir "$lockdir" || { echo 'clock operation busy' >&2; exit 1; }
     trap 'rmdir "$lockdir"' EXIT
@@ -28,38 +33,52 @@ fi
 rails() {
     [ "$version" = $((0x30000000)) ] && [ "$sawid" = $((0x2010086f)) ] &&
         [ "$saw_idle" = 1 ] || die 'need exact idle SAW v3 boot state'
-    [ "$type:$subtype:$range:$code:$smode:$stepctl" = 28:9:0:184:64:130 ] &&
-        [ "$s8" = 1000000 ] || die 'need unchanged S8 boot settings'
+    [ "$type:$subtype:$range:$smode:$stepctl" = 28:9:0:64:130 ] &&
+        [ "$s8" = "$1" ] || die "need S8 at $1 uV in unchanged range, mode and STEP_CTRL"
 }
-rails
+# Use the fuse-derived stock CPR ceiling. Keep the boot floor for CCI.
+required() {
+    corner "$1"
+    need=$uv
+    if [ "$need" -lt 1000000 ]; then need=1000000; fi
+    [ "$need" -le "$ceiling" ] || die "S8 outside bounds for $1 kHz"
+}
+required "$khz"
+rails "$need"
 [ "$m0" = $((0x80000007)) ] && [ "$u0" = $((0x11f)) ] &&
     [ "$f0" = 1536000 ] && [ "$cfg0" = $((0x4d6968)) ] &&
     [ "$lo0" = $((0x80000000)) ] && [ "$hi0" = 1 ] || die 'unexpected boot PLL0'
 [ "$cfg1" = $((0x4d6968)) ] && [ "$hi1" = 1 ] && [ "$alpha1" = 0 ] || die 'unexpected PLL1 configuration'
 boot=$((0x80000004))
-alt=$((0x80000002))
+main=$((0x80000002))
+early=$((0x8000000c))
+alt=$main
+if [ "$target" -gt 960000 ]; then alt=$early; fi
 spare=0xf9015040
 if [ "$mux" = "$boot" ] && [ "$khz" = 768000 ]; then
     if [ "$target" = 768000 ]; then echo 'Already at 768 MHz. No writes.'; exit 0; fi
     if [ "$m1" = $((0x41000000)) ]; then
         [ "$u1:$l1" = 8:0 ] && [ "$lo1" = $((0x80000000)) ] || die 'unexpected PLL1 handoff'
     elif [ $((m1 & 0x3fffffff)) = 0 ]; then
-        [ "$u1" = 265 ] && [ "$lo1" = $((0x800000c0)) ] &&
-            { [ "$l1" = 90 ] || [ "$l1" = 100 ]; } || die 'unexpected disabled PLL1'
+        [ "$u1" = 265 ] && [ "$lo1" = $((0x800000c0)) ] || die 'unexpected disabled PLL1'
+        case "$l1" in 65|70|77|81|90|100) ;; *) die 'unexpected disabled PLL1 L';; esac
     else
         die 'unrecognized spare MODE'
     fi
-elif [ "$target" = 768000 ] && [ "$mux" = "$alt" ]; then
-    [ $((m1 & 0xbfffffff)) = $((0x8000000f)) ] && [ "$u1" = 265 ] && [ "$lo1" = $((0x800000c0)) ] &&
-        { [ "$khz" = 864000 ] || [ "$khz" = 960000 ]; } || die 'unexpected running PLL1'
+elif [ "$mux" = "$main" ] || [ "$mux" = "$early" ]; then
+    [ $((m1 & 0xbfffffff)) = $((0x8000000f)) ] && [ "$u1" = 265 ] &&
+        [ "$lo1" = $((0x800000c0)) ] || die 'unexpected running PLL1'
+    case "$hf:$lf:$khz" in
+        0:1:864000|0:1:960000|1:2:1248000|1:2:1344000|1:2:1478400|1:2:1555200) ;;
+        *) die 'unrecognized PLL1 rate or path';;
+    esac
+    if [ "$khz" = "$target" ]; then die 'already on PLL1 at requested rate'; fi
 else
-    die 'need known boot mux or return to 768 first'
+    die 'need known boot or PLL1 mux'
 fi
-for rate in "$khz" "$target"; do
-    corner "$rate"
-    [ "$s8" -ge "$uv" ] && [ "$s8" -le "$ceiling" ] || die "S8 outside bounds for $rate kHz"
-done
-echo "Requested $target kHz, corner $c, open-loop $uv uV. S8 remains at $s8 uV."
+required "$target"
+goal=$need
+echo "Requested $target kHz, corner $c, open-loop $uv uV. S8 $s8 -> $goal uV."
 mx_held() {
     [ -r "$guard" ] && [ "$(cat "$guard")" = 6 ] &&
         [ "$(cat "$dbg/pm_genpd/mx_ao/current_state")" = on ] &&
@@ -71,6 +90,21 @@ if ! mx_held; then
     echo 'BLOCKED: MX_AO 6 hold and SCM MEM-ACC check required' >&2
     if [ "$dry" = 0 ]; then exit 1; fi
     blocked=1
+fi
+s8_ok() {
+    [ "$(cat "$s8dir/s8_uv")" = "$s8" ] &&
+        cci=$(cat "$s8dir/cci_khz") &&
+        [ "$cci" -gt 0 ] && [ "$cci" -le 600000 ] &&
+        echo "CCI $cci kHz (unchanged)"
+}
+control=0
+if [ "$goal" -gt 1000000 ] || [ "$s8" -gt 1000000 ]; then
+    control=1
+    if ! s8_ok; then
+        echo 'BLOCKED: need angler_s8 readback and known CCI <=600 MHz' >&2
+        if [ "$dry" = 0 ]; then exit 1; fi
+        blocked=1
+    fi
 fi
 # Both project images support fractional sleep. Fail before any clock write.
 sleep 0.001 || die 'need fractional sleep'
@@ -115,14 +149,45 @@ boot_ok() {
     check 0xf9015008 0xffffffff 0
     check 0xf9015010 0xffffffff 0x11f
 }
+supply_ok() {
+    mx_held || die 'lost MX'
+    if [ "$control" = 1 ]; then s8_ok || die 'S8 or CCI changed'; fi
+    pmic RANGE 0x2940
+    [ "$byte" = 0 ] || die 'S8 range changed'
+    pmic VSET 0x2941
+    [ "$byte" = "$code" ] || die 'S8 VSET changed'
+    for reg in 0xf9065014 0xf906501c 0xf9065020 0xf906504c; do check "$reg" 0xffffffff 0; done
+}
+set_s8() {
+    if [ "$s8" = "$1" ]; then return; fi
+    printf 'S8 %d -> %d uV (VSET 0x%02x), wait for slew and verify\n' "$s8" "$1" "$((($1-offset)/step))"
+    if [ "$dry" = 0 ]; then
+        boot_ok
+        check 0xf900d054 0xffffffff "$boot"
+        supply_ok
+        printf '%s\n' "$1" > "$s8dir/s8_uv" || die 'S8 write failed'
+        sleep 0.001
+    fi
+    s8=$1
+    code=$(((s8-offset)/step))
+    if [ "$dry" = 0 ]; then supply_ok; fi
+}
+# LF stays on PLL0 MAIN while HF selects EARLY. Change one field at a time.
+select_mux() {
+    mask=0x06
+    if [ "$mux" = "$early" ] || [ "$1" = "$early" ]; then mask=0x18; fi
+    printf 'RMW 0xf900d054 mask=0x%02x value=0x%02x\n' "$mask" "$(($1&mask))"
+    if [ "$dry" = 0 ]; then
+        "$mem" s 0xf900d054 "$mask" "$(($1&mask))"
+        barrier
+    fi
+    delay
+    check 0xf900d054 0xffffffff "$1"
+    mux=$1
+}
 switch_to() {
     if [ "$dry" = 0 ]; then
-        mx_held || die 'lost MX'
-        pmic RANGE 0x2940
-        [ "$byte" = 0 ] || die 'S8 range changed'
-        pmic VSET 0x2941
-        [ "$byte" = "$code" ] || die 'S8 VSET changed'
-        for reg in 0xf9065014 0xf906501c 0xf9065020 0xf906504c; do check "$reg" 0xffffffff 0; done
+        supply_ok
         boot_ok
         check 0xf900d054 0xffffffff "$mux"
         if [ "$1" = "$alt" ]; then
@@ -132,22 +197,49 @@ switch_to() {
             check "$spare" 0xbfffffff 0x8000000f
         fi
     fi
-    # Only LF[2:1] changes. Preserve bit 31 and HF=0.
-    printf 'RMW 0xf900d054 mask=0x06 value=0x%02x\n' "$(($1&6))"
-    if [ "$dry" = 0 ]; then
-        "$mem" s 0xf900d054 0x06 "$(($1&6))"
-        barrier
-    fi
-    delay
-    check 0xf900d054 0xffffffff "$1"
+    select_mux "$1"
 }
-if [ "$target" = 768000 ]; then
+# Only armed for transitions starting on the boot parent. Never disable a
+# suspect PLL or lower S8 on an error. Require a fresh boot before retry.
+recover() {
+    boot_ok
+    word recovery_mux 0xf900d054
+    mux=$value
+    if [ "$mux" = "$alt" ]; then
+        check 0xf900d054 0xffffffff "$alt"
+        select_mux "$boot"
+    fi
+    check 0xf900d054 0xffffffff "$boot"
+    boot_ok
+    echo 'Failure, verified 768 MHz. Leave rails and spare alone until reset.'
+}
+finish() {
+    rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    if [ "$rc" -ne 0 ]; then
+        (set -e; recover)
+        if [ "$?" -ne 0 ]; then echo 'CRITICAL: cannot verify fallback, reset required' >&2; fi
+    fi
+    rmdir "$lockdir"
+    exit "$rc"
+}
+if [ "$mux" != "$boot" ]; then
     switch_to "$boot"
     boot_ok
     check "$spare" 0xbfffffff 0x8000000f
     check 0xf900d054 0xffffffff "$boot"
     put 0 0
-else
+    if [ "$dry" = 0 ]; then
+        word disabled "$spare"
+        m1=$value
+        [ $((m1 & 0x3fffffff)) = 0 ] || die 'PLL1 enabled again'
+    fi
+fi
+if [ "$dry" = 0 ]; then trap finish EXIT; fi
+set_s8 "$goal"
+if [ "$target" != 768000 ]; then
     boot_ok
     check 0xf900d054 0xffffffff "$boot"
     check "$spare" 0xffffffff "$m1"
@@ -174,8 +266,11 @@ else
     switch_to "$alt"
 fi
 if [ "$dry" = 1 ]; then exit "$blocked"; fi
+expected_mux=$mux
 . "$here/probe.sh"
-rails
-mx_held || die 'lost MX'
+rails "$goal"
+supply_ok
+boot_ok
+[ "$mux" = "$expected_mux" ] || die 'unexpected final mux, reset'
 [ "$khz" = "$target" ] || die 'unexpected final rate, reset'
 echo "Verified $target kHz"
