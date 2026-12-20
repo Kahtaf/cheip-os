@@ -71,12 +71,23 @@ int main(int argc, char **argv)
 
 	if (argc != 2 && argc != 3)
 		return 2;
+	setbuf(stdout, NULL);
 	int fd = open(argv[1], O_RDWR | O_NONBLOCK);
 	if (fd < 0)
 		fail(argv[1]);
 	if (strstr(argv[1], "/media"))
 		return graph(fd);
 	CALL(VIDIOC_QUERYCAP, cap);
+	if (argc == 3) {
+		pix->width = 3280;
+		pix->height = 2464;
+		pix->pixelformat = V4L2_PIX_FMT_SRGGB10P;
+		pix->field = V4L2_FIELD_NONE;
+		CALL(VIDIOC_S_FMT, fmt);
+		if (pix->width != 3280 || pix->height != 2464 ||
+		    pix->pixelformat != V4L2_PIX_FMT_SRGGB10P)
+			return 2;
+	}
 	CALL(VIDIOC_G_FMT, fmt);
 	printf("%s driver=%s card=%s format=%.4s %ux%u stride=%u\n", argv[1],
 	       cap.driver, cap.card, (char *)&pix->pixelformat, pix->width, pix->height,
@@ -96,8 +107,10 @@ int main(int argc, char **argv)
 			      fd, plane.m.mem_offset);
 		if (map[i] == MAP_FAILED)
 			fail("mmap");
+		memset(map[i], 0, size[i]);
 		CALL(VIDIOC_QBUF, b);
 	}
+	puts("Starting VFE0 RDI0");
 	CALL(VIDIOC_STREAMON, type);
 	for (int n = 0; n < 8; n++) {
 		struct pollfd p = { .fd = fd, .events = POLLIN };
@@ -129,9 +142,14 @@ int main(int argc, char **argv)
 			diff += data[j] != first[j];
 		}
 		printf("seq=%u bytes=%u nonzero=%u changed=%u\n", b.sequence, len, nz, diff);
-		if (!nz)
+		if (nz < 4100 * 2464 / 100 || len < 4100 * 2464)
 			return 1;
-		changed |= diff != 0;
+		/* Require more changes than the trailing alignment slack. */
+		changed |= diff > 16384;
+		if (n != 0 && n != 7) {
+			CALL(VIDIOC_QBUF, b);
+			continue;
+		}
 		if (snprintf(path, sizeof(path), "%s-%d.raw", argv[2], n) >= (int)sizeof(path))
 			return 2;
 		FILE *f = fopen(path, "wbx");
