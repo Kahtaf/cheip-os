@@ -1,0 +1,46 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: msm8994-huawei-angler: add simple-framebuffer
+
+What: describe the framebuffer the bootloader leaves running in
+cont_splash_mem, at 720x1280 XRGB8888 upscaled 2x by MDP, with the MDSS clocks and GDSC it needs.
+Why: mainline has no MDSS/DSI panel support for angler, so without this
+the screen stays black. Same approach as msm8992-xiaomi-libra.
+How tested: temporary fastboot boot on a Nexus 6P (see README).
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 10:26:08
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 10:26:08
+@@ -24,7 +24,34 @@
+ 	};
+ 
+ 	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
+ 		stdout-path = "serial0:115200n8";
++
++		/*
++		 * The bootloader leaves the panel running and scanning out of
++		 * cont_splash_mem. Keep drawing there until there is a panel driver.
++		 * Half resolution: init sets the two MDP VIG pipes to scale it 2x
++		 * (a quarter of the pixels for the CPU renderer).
++		 */
++		framebuffer0: framebuffer@3401000 {
++			compatible = "simple-framebuffer";
++			reg = <0 0x03401000 0 (720 * 1280 * 4)>;
++			width = <720>;
++			height = <1280>;
++			stride = <(720 * 4)>;
++			format = "x8r8g8b8";
++			clocks = <&mmcc MDSS_AHB_CLK>,
++				 <&mmcc MDSS_AXI_CLK>,
++				 <&mmcc MDSS_VSYNC_CLK>,
++				 <&mmcc MDSS_MDP_CLK>,
++				 <&mmcc MDSS_BYTE0_CLK>,
++				 <&mmcc MDSS_PCLK0_CLK>,
++				 <&mmcc MDSS_ESC0_CLK>;
++			power-domains = <&mmcc MDSS_GDSC>;
++		};
+ 	};
+ 
+ 	reserved-memory {

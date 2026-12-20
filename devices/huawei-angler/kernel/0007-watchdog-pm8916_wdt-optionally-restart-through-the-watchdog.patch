@@ -1,0 +1,75 @@
+From: Cheip OS angler port
+Subject: [PATCH] watchdog: pm8916_wdt: optionally restart through the watchdog
+
+What: with the "qcom,restart-through-wdt" DT property, a reboot notifier arms
+the PMIC watchdog with a 1 s timeout when the kernel restarts.
+Why: the Nexus 6P has no PSCI, and the qcom,pshold restart does not reset the
+SoC (the log ends at "reboot: Restarting system"), so "reboot" left the phone
+hung. A notifier, not a restart handler: the PMIC regmap may sleep, and
+restart handlers run with interrupts off.
+How tested: see README. RFC for upstream: the binding needs the new property.
+---
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -6,6 +6,7 @@
+ #include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/watchdog.h>
+ 
+@@ -40,8 +41,37 @@
+ 	struct regmap *regmap;
+ 	struct watchdog_device wdev;
+ 	u32 baseaddr;
++	struct notifier_block reboot_nb;
+ };
+ 
++/*
++ * Some boards (Nexus 6P: no PSCI, and the PS_HOLD restart does not reset the
++ * SoC) have no other working way to restart. With "qcom,restart-through-wdt"
++ * the watchdog is armed with its shortest timeout when the kernel restarts.
++ * This runs as a reboot notifier, in process context, because the PMIC regmap
++ * may sleep and restart handlers run with interrupts off.
++ */
++static int pm8916_wdt_reboot_notify(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	struct pm8916_wdt *wdt = container_of(nb, struct pm8916_wdt, reboot_nb);
++
++	if (action != SYS_RESTART)
++		return NOTIFY_DONE;
++
++	regmap_update_bits(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_CTL2,
++			   S2_RESET_EN_BIT, 0);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER, 1);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, 0);
++	regmap_update_bits(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_CTL2,
++			   S2_RESET_EN_BIT, S2_RESET_EN_BIT);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_PET,
++		     WATCHDOG_PET_BIT);
++	pr_emerg("pm8916_wdt: restarting through the PMIC watchdog\n");
++
++	return NOTIFY_DONE;
++}
++
+ static int pm8916_wdt_start(struct watchdog_device *wdev)
+ {
+ 	struct pm8916_wdt *wdt = watchdog_get_drvdata(wdev);
+@@ -229,6 +259,15 @@
+ 
+ 	watchdog_init_timeout(&wdt->wdev, 0, dev);
+ 	pm8916_wdt_configure_timers(&wdt->wdev);
++
++	if (device_property_read_bool(dev, "qcom,restart-through-wdt")) {
++		/* after the watchdog core's own notifier, which may stop the watchdog */
++		wdt->reboot_nb.notifier_call = pm8916_wdt_reboot_notify;
++		wdt->reboot_nb.priority = -1;
++		err = devm_register_reboot_notifier(dev, &wdt->reboot_nb);
++		if (err)
++			return err;
++	}
+ 
+ 	return devm_watchdog_register_device(dev, &wdt->wdev);
+ }

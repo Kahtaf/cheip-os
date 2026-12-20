@@ -1,0 +1,27 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: msm8994-huawei-angler: enable the PMIC watchdog
+
+What: add the qcom,pm8916-wdt child to the PM8994 PON block.
+Why: angler's firmware has no PSCI and the PS_HOLD restart does not reset the
+phone, so a hung or rebooting kernel stays dead. The PM8994 PON watchdog uses
+the same registers as PM8916's (S1/S2 timers 0x54/0x55, S2 ctl 0x56/0x57,
+pet 0x58) and resets the phone reliably.
+How tested: armed by hand from lk2nd on a Nexus 6P (ANGLER-VN2), it warm-reset
+the phone after the programmed time; see README.
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -175,3 +175,13 @@
+ &blsp1_uart2 {
+ 	status = "disabled";
+ };
++
++&pm8994_pon {
++	watchdog {
++		compatible = "qcom,pm8916-wdt";
++		interrupts = <0x0 0x8 6 IRQ_TYPE_EDGE_RISING>;
++		timeout-sec = <60>;
++		/* PS_HOLD does not reset angler: restart through the watchdog (patch 0007) */
++		qcom,restart-through-wdt;
++	};
++};

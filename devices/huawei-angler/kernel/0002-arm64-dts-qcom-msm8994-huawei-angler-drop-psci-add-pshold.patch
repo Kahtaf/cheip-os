@@ -1,0 +1,50 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: msm8994-huawei-angler: drop PSCI, reset via PS_HOLD
+
+What: delete the psci node (as msm8992-lg-bullhead does), add the
+qcom,pshold restart node at 0xfc4ab000 and a ramoops region at
+0x1ff00000 so a log survives resets during bring-up.
+Why: the angler firmware has no PSCI (stock uses qcom,8994-arm-cortex-acc);
+mainline hangs or cannot reset. Stock resets through PS_HOLD.
+How tested: fastboot boot on a Nexus 6P (ANGLER-VN2), see README.
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 14:01:48
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 14:01:48
+@@ -67,6 +67,15 @@
+ 			no-map;
+ 		};
+ 
++		/* Kernel log that survives a reset, for bring-up without UART. */
++		ramoops@1ff00000 {
++			compatible = "ramoops";
++			reg = <0x0 0x1ff00000 0x0 0x100000>;
++			console-size = <0x80000>;
++			record-size = <0x10000>;
++			pmsg-size = <0x10000>;
++		};
++
+ 		reserved@6300000 {
+ 			reg = <0 0x06300000 0 0x700000>;
+ 			no-map;
+@@ -107,3 +116,21 @@
+ 	status = "okay";
+ 	mmc-hs400-1_8v;
+ };
++
++/*
++ * The angler firmware brings CPUs up through the Qualcomm ACC/SCM path
++ * ("qcom,8994-arm-cortex-acc" downstream) and has no PSCI. The PSCI HVC
++ * calls msm8994.dtsi makes never return here, so drop PSCI (like
++ * msm8992-lg-bullhead) and reset through PS_HOLD as the stock kernel does.
++ */
++/ {
++	/delete-node/ psci;
++};
++
++
++&soc {
++	restart@fc4ab000 {
++		compatible = "qcom,pshold";
++		reg = <0xfc4ab000 0x4>;
++	};
++};

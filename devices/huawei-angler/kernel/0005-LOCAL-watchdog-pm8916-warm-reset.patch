@@ -1,0 +1,17 @@
+From: Cheip OS angler port
+Subject: [PATCH] LOCAL: watchdog: pm8916_wdt: warm reset instead of hard reset
+
+Not for upstream as is. A hard reset power-cycles DDR and loses the ramoops
+log we read back through lk2nd; a warm reset keeps it.
+---
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -205,7 +205,7 @@
+ 	/* Configure watchdog to hard-reset mode */
+ 	err = regmap_write(wdt->regmap,
+ 			   wdt->baseaddr + PON_PMIC_WD_RESET_S2_CTL,
+-			   RESET_TYPE_HARD);
++			   RESET_TYPE_WARM);
+ 	if (err) {
+ 		dev_err(dev, "failed configure watchdog\n");
+ 		return err;

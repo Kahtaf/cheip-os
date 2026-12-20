@@ -1,0 +1,34 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: msm8994-huawei-angler: keep the kernel off the UART
+
+What: drop stdout-path and the serial0 alias, disable blsp1_uart2.
+Why: without a UART cable the bootloader leaves the port's clock off and an
+early console polls TX_READY forever (no timeout in msm_serial), hanging
+boot before anything else runs. (Hypothesis from research-codex.md.)
+How tested: fastboot boot on a Nexus 6P (ANGLER-VN2), see README.
+---
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 14:22:22
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 14:22:22
+@@ -134,3 +134,22 @@
+ 		reg = <0xfc4ab000 0x4>;
+ 	};
+ };
++
++/*
++ * No UART cable during bring-up: with the port's clock left off by the
++ * bootloader, the early console polls TX_READY forever (msm_serial has no
++ * timeout). Keep the kernel off the serial port entirely.
++ */
++/ {
++	chosen {
++		/delete-property/ stdout-path;
++	};
++
++	aliases {
++		/delete-property/ serial0;
++	};
++};
++
++&blsp1_uart2 {
++	status = "disabled";
++};

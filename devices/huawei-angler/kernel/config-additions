@@ -1,0 +1,28 @@
+# Merged on top of the pmaports config of linux-postmarketos-qcom-msm8994 (6.16)
+# Screen: the bootloader's framebuffer, read by simpledrm until MDSS/DSI are upstream
+# CONFIG_FB_SIMPLE is not set
+CONFIG_DRM=y
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+# USB gadget (network + serial console) for bring-up from a computer
+CONFIG_USB_LIBCOMPOSITE=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_F_ECM=y
+CONFIG_USB_F_ACM=y
+CONFIG_USB_U_ETHER=y
+CONFIG_USB_U_SERIAL=y
+# The display refresh and the clock tools poke MDP/PLL registers from userspace
+# CONFIG_STRICT_DEVMEM is not set
+# CONFIG_IO_STRICT_DEVMEM is not set
+# Kernel log kept in RAM across a reset (lk2nd passes the region on)
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+# PM8994 PMIC watchdog: the only reset that works (PS_HOLD does not)
+CONFIG_PM8916_WATCHDOG=y
+CONFIG_REGULATOR_QCOM_SMD_RPM=y
+CONFIG_INPUT_EVDEV=y
