@@ -1,0 +1,100 @@
+From: Cheip OS angler port
+Subject: [PATCH] firmware: qcom: use SiP for OCMEM and expose checked PTBL init
+
+Use the same service owner for OCMEM lock and unlock as the capability
+query on SMCCC. Check both calls before acquiring graphics memory.
+Preserve the existing PTBL API for other targets. A fresh MSM8994 GPU
+table needs explicit success from both transport and firmware.
+
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -954,7 +954,7 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_iommu_secure_ptbl_size);
+ 
+-int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare)
++static int scm_ptbl_init(u64 addr, u32 size, u32 spare, bool strict)
+ {
+ 	struct qcom_scm_desc desc = {
+ 		.svc = QCOM_SCM_SVC_MP,
+@@ -966,15 +966,29 @@
+ 		.args[2] = spare,
+ 		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+-	int ret;
+-
+-	ret = qcom_scm_call(__scm->dev, &desc, NULL);
++	struct qcom_scm_res res = {};
++	int ret;
++
++	ret = qcom_scm_call(__scm->dev, &desc, strict ? &res : NULL);
++	if (strict)
++		return ret ?: (s32)res.result[0];
+ 
+ 	/* the pg table has been initialized already, ignore the error */
+ 	if (ret == -EPERM)
+ 		ret = 0;
+ 
+ 	return ret;
++}
++
++int qcom_scm_iommu_secure_ptbl_init_checked(u64 addr, u32 size, u32 spare)
++{
++	return scm_ptbl_init(addr, size, spare, true);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_iommu_secure_ptbl_init_checked);
++
++int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare)
++{
++	return scm_ptbl_init(addr, size, spare, false);
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_iommu_secure_ptbl_init);
+ 
+@@ -1137,6 +1151,13 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_ocmem_lock_available);
+ 
++bool qcom_scm_ocmem_unlock_available(void)
++{
++	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_OCMEM,
++					    QCOM_SCM_OCMEM_UNLOCK_CMD);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_ocmem_unlock_available);
++
+ /**
+  * qcom_scm_ocmem_lock() - call OCMEM lock interface to assign an OCMEM
+  * region to the specified initiator
+@@ -1150,6 +1171,7 @@
+ 			u32 mode)
+ {
+ 	struct qcom_scm_desc desc = {
++		.owner = ARM_SMCCC_OWNER_SIP,
+ 		.svc = QCOM_SCM_SVC_OCMEM,
+ 		.cmd = QCOM_SCM_OCMEM_LOCK_CMD,
+ 		.args[0] = id,
+@@ -1174,6 +1196,7 @@
+ int qcom_scm_ocmem_unlock(enum qcom_scm_ocmem_client id, u32 offset, u32 size)
+ {
+ 	struct qcom_scm_desc desc = {
++		.owner = ARM_SMCCC_OWNER_SIP,
+ 		.svc = QCOM_SCM_SVC_OCMEM,
+ 		.cmd = QCOM_SCM_OCMEM_UNLOCK_CMD,
+ 		.args[0] = id,
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -88,6 +88,7 @@
+ int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank);
+ bool qcom_scm_set_gpu_smmu_aperture_is_available(void);
+ int qcom_scm_iommu_secure_ptbl_size(u32 spare, size_t *size);
++int qcom_scm_iommu_secure_ptbl_init_checked(u64 addr, u32 size, u32 spare);
+ int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare);
+ int qcom_scm_iommu_set_cp_pool_size(u32 spare, u32 size);
+ int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
+@@ -97,6 +98,7 @@
+ 			unsigned int dest_cnt);
+ 
+ bool qcom_scm_ocmem_lock_available(void);
++bool qcom_scm_ocmem_unlock_available(void);
+ int qcom_scm_ocmem_lock(enum qcom_scm_ocmem_client id, u32 offset, u32 size,
+ 			u32 mode);
+ int qcom_scm_ocmem_unlock(enum qcom_scm_ocmem_client id, u32 offset, u32 size);
