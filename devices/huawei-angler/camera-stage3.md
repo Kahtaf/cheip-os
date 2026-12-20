@@ -36,3 +36,12 @@ Use a fresh RAM boot for each next stop. 17 reads CB0, 18 clears any
 observed fault, 19 routes SIDs 0 and 1 to CB0 and registers the IOMMU,
 20 loads CAMSS and 21 sets the front sensor route. The diagnostic holds
 power and clock votes until reboot. It leaves CPP and CB2 untouched.
+
+## Stage 3e
+
+Apply 0048 after 0047 for the CSID2 power fix. The ISPIF routes CSID2
+to the only enabled VFE, index 0. The original parent lookup used
+index 2 and rejected video open with EINVAL. On hardware all four CAMSS
+power callbacks, all four link checks and all four CAMSS stream starts
+passed after 0048. The sensor stream start then returned EINVAL and
+the pipeline shut down. Include angler-pipe in the kernel log filter.

@@ -1,0 +1,428 @@
+From: Cheip OS angler port
+Subject: [PATCH] camss: use VFE0 for Angler CSID2 and trace the media pipeline
+
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -675,12 +675,20 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int csid_set_power(struct v4l2_subdev *sd, int on)
++static int csid_set_power_impl(struct v4l2_subdev *sd, int on)
+ {
+ 	struct csid_device *csid = v4l2_get_subdevdata(sd);
+ 	struct camss *camss = csid->camss;
+ 	struct device *dev = camss->dev;
++	unsigned int parent = csid->id;
+ 	int ret = 0;
++
++	/* Angler routes CSID2 through ISPIF to its only enabled VFE. */
++	if (of_device_is_compatible(dev->of_node, "huawei,angler-vfe46")) {
++		parent = 0;
++		dev_info(dev, "angler-pipe CSID%u parent VFE%u on=%d\n",
++			 csid->id, parent, on);
++	}
+ 
+ 	if (on) {
+ 		/*
+@@ -688,19 +696,19 @@
+ 		 * switching on the CSID. Do so unconditionally, as there is no
+ 		 * drawback in following the same powering order on older SoCs.
+ 		 */
+-		ret = csid->res->parent_dev_ops->get(camss, csid->id);
++		ret = csid->res->parent_dev_ops->get(camss, parent);
+ 		if (ret < 0)
+ 			return ret;
+ 
+ 		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret < 0)
+-			return ret;
++			goto put_parent;
+ 
+ 		ret = regulator_bulk_enable(csid->num_supplies,
+ 					    csid->supplies);
+ 		if (ret < 0) {
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		ret = csid_set_clock_rates(csid);
+@@ -708,7 +716,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
+@@ -716,7 +724,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		csid->phy.need_vc_update = true;
+@@ -730,7 +738,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		csid->res->hw_ops->hw_version(csid);
+@@ -740,11 +748,25 @@
+ 		regulator_bulk_disable(csid->num_supplies,
+ 				       csid->supplies);
+ 		pm_runtime_put_sync(dev);
+-		csid->res->parent_dev_ops->put(camss, csid->id);
++		put_parent:
++		csid->res->parent_dev_ops->put(camss, parent);
+ 	}
+ 
+ 	return ret;
+ }
++static int csid_set_power(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_power(%d) begin\n", sd->name, on);
++	ret = csid_set_power_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_power(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_power(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * csid_set_stream - Enable/disable streaming on CSID module
+@@ -755,7 +777,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int csid_set_stream(struct v4l2_subdev *sd, int enable)
++static int csid_set_stream_impl(struct v4l2_subdev *sd, int enable)
+ {
+ 	struct csid_device *csid = v4l2_get_subdevdata(sd);
+ 	int ret;
+@@ -782,6 +804,19 @@
+ 
+ 	return 0;
+ }
++static int csid_set_stream(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_stream(%d) begin\n", sd->name, on);
++	ret = csid_set_stream_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_stream(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_stream(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * __csid_get_format - Get pointer to format structure
+@@ -1337,9 +1372,19 @@
+ 	.open = csid_init_formats,
+ };
+ 
++static int angler_validate(struct media_link *link)
++{
++	int ret = v4l2_subdev_link_validate(link);
++
++	pr_info("angler-pipe validate %s:%u -> %s:%u ret=%d\n",
++		link->source->entity->name, link->source->index,
++		link->sink->entity->name, link->sink->index, ret);
++	return ret;
++}
++
+ static const struct media_entity_operations csid_media_ops = {
+ 	.link_setup = csid_link_setup,
+-	.link_validate = v4l2_subdev_link_validate,
++	.link_validate = angler_validate,
+ };
+ 
+ /*
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -205,7 +205,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int csiphy_set_power(struct v4l2_subdev *sd, int on)
++static int csiphy_set_power_impl(struct v4l2_subdev *sd, int on)
+ {
+ 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+ 	struct device *dev = csiphy->camss->dev;
+@@ -257,6 +257,19 @@
+ 
+ 	return 0;
+ }
++static int csiphy_set_power(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_power(%d) begin\n", sd->name, on);
++	ret = csiphy_set_power_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_power(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_power(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * csiphy_stream_on - Enable streaming on CSIPHY module
+@@ -324,7 +337,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int csiphy_set_stream(struct v4l2_subdev *sd, int enable)
++static int csiphy_set_stream_impl(struct v4l2_subdev *sd, int enable)
+ {
+ 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+ 	int ret = 0;
+@@ -336,6 +349,19 @@
+ 
+ 	return ret;
+ }
++static int csiphy_set_stream(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_stream(%d) begin\n", sd->name, on);
++	ret = csiphy_set_stream_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_stream(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_stream(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * __csiphy_get_format - Get pointer to format structure
+@@ -779,9 +805,19 @@
+ 	.open = csiphy_init_formats,
+ };
+ 
++static int angler_validate(struct media_link *link)
++{
++	int ret = v4l2_subdev_link_validate(link);
++
++	pr_info("angler-pipe validate %s:%u -> %s:%u ret=%d\n",
++		link->source->entity->name, link->source->index,
++		link->sink->entity->name, link->sink->index, ret);
++	return ret;
++}
++
+ static const struct media_entity_operations csiphy_media_ops = {
+ 	.link_setup = csiphy_link_setup,
+-	.link_validate = v4l2_subdev_link_validate,
++	.link_validate = angler_validate,
+ };
+ 
+ /*
+--- a/drivers/media/platform/qcom/camss/camss-ispif.c
++++ b/drivers/media/platform/qcom/camss/camss-ispif.c
+@@ -356,7 +356,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int ispif_set_power(struct v4l2_subdev *sd, int on)
++static int ispif_set_power_impl(struct v4l2_subdev *sd, int on)
+ {
+ 	struct ispif_line *line = v4l2_get_subdevdata(sd);
+ 	struct ispif_device *ispif = line->ispif;
+@@ -410,6 +410,19 @@
+ 
+ 	return ret;
+ }
++static int ispif_set_power(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_power(%d) begin\n", sd->name, on);
++	ret = ispif_set_power_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_power(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_power(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * ispif_select_clk_mux - Select clock for PIX/RDI interface
+@@ -799,7 +812,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int ispif_set_stream(struct v4l2_subdev *sd, int enable)
++static int ispif_set_stream_impl(struct v4l2_subdev *sd, int enable)
+ {
+ 	struct ispif_line *line = v4l2_get_subdevdata(sd);
+ 	struct ispif_device *ispif = line->ispif;
+@@ -864,6 +877,19 @@
+ 
+ 	return 0;
+ }
++static int ispif_set_stream(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_stream(%d) begin\n", sd->name, on);
++	ret = ispif_set_stream_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_stream(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_stream(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * __ispif_get_format - Get pointer to format structure
+@@ -1360,9 +1386,19 @@
+ 	.open = ispif_init_formats,
+ };
+ 
++static int angler_validate(struct media_link *link)
++{
++	int ret = v4l2_subdev_link_validate(link);
++
++	pr_info("angler-pipe validate %s:%u -> %s:%u ret=%d\n",
++		link->source->entity->name, link->source->index,
++		link->sink->entity->name, link->sink->index, ret);
++	return ret;
++}
++
+ static const struct media_entity_operations ispif_media_ops = {
+ 	.link_setup = ispif_link_setup,
+-	.link_validate = v4l2_subdev_link_validate,
++	.link_validate = angler_validate,
+ };
+ 
+ /*
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -1189,7 +1189,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int vfe_set_power(struct v4l2_subdev *sd, int on)
++static int vfe_set_power_impl(struct v4l2_subdev *sd, int on)
+ {
+ 	struct vfe_line *line = v4l2_get_subdevdata(sd);
+ 	struct vfe_device *vfe = to_vfe(line);
+@@ -1205,6 +1205,19 @@
+ 
+ 	return 0;
+ }
++static int vfe_set_power(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_power(%d) begin\n", sd->name, on);
++	ret = vfe_set_power_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_power(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_power(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * vfe_set_stream - Enable/disable streaming on VFE module
+@@ -1215,7 +1228,7 @@
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+-static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
++static int vfe_set_stream_impl(struct v4l2_subdev *sd, int enable)
+ {
+ 	struct vfe_line *line = v4l2_get_subdevdata(sd);
+ 	struct vfe_device *vfe = to_vfe(line);
+@@ -1236,6 +1249,19 @@
+ 
+ 	return ret;
+ }
++static int vfe_set_stream(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_stream(%d) begin\n", sd->name, on);
++	ret = vfe_set_stream_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_stream(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_stream(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ /*
+  * __vfe_get_format - Get pointer to format structure
+@@ -1960,9 +1986,19 @@
+ 	.open = vfe_init_formats,
+ };
+ 
++static int angler_validate(struct media_link *link)
++{
++	int ret = v4l2_subdev_link_validate(link);
++
++	pr_info("angler-pipe validate %s:%u -> %s:%u ret=%d\n",
++		link->source->entity->name, link->source->index,
++		link->sink->entity->name, link->sink->index, ret);
++	return ret;
++}
++
+ static const struct media_entity_operations vfe_media_ops = {
+ 	.link_setup = vfe_link_setup,
+-	.link_validate = v4l2_subdev_link_validate,
++	.link_validate = angler_validate,
+ };
+ 
+ static int vfe_bpl_align(struct vfe_device *vfe)
+--- a/drivers/media/i2c/angler-imx179.c
++++ b/drivers/media/i2c/angler-imx179.c
+@@ -59,7 +59,7 @@
+ 	.set_fmt = angler_fmt,
+ };
+ 
+-static int angler_stream(struct v4l2_subdev *sd, int enable)
++static int angler_stream_impl(struct v4l2_subdev *sd, int enable)
+ {
+ 	struct angler_sensor *s = container_of(sd, struct angler_sensor, sd);
+ 	struct i2c_client *client = v4l2_get_subdevdata(sd);
+@@ -117,6 +117,19 @@
+ 	mutex_unlock(&s->lock);
+ 	return ret;
+ }
++static int angler_stream(struct v4l2_subdev *sd, int on)
++{
++	int ret;
++
++	pr_info("angler-pipe %s s_stream(%d) begin\n", sd->name, on);
++	ret = angler_stream_impl(sd, on);
++	if (ret < 0)
++		dev_err(sd->dev, "angler-pipe %s s_stream(%d) failed %d\n", sd->name, on, ret);
++	else
++		pr_info("angler-pipe %s s_stream(%d) done %d\n", sd->name, on, ret);
++	return ret;
++}
++
+ 
+ static const struct v4l2_subdev_video_ops stream_ops = {
+ 	.s_stream = angler_stream,

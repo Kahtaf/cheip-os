@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 report() {
-	dmesg | grep -Ei 'angler-bisect|angler-ptbl|iommu sec: pgtable|VFE46|CSI[DP]|phy2 version|VFE0 version|mode_select|rear (standby|model|[0-9a-f]+ ID)|front ID|vfe-bus|fda4|secure init|Unhandled context|iommu fault|unhandled fault|camss.*(failed|timeout|error)|Oops|paging request|unknown symbol|overflow|violation' | tail -165 || :
+	dmesg | grep -Ei 'angler-pipe|angler-bisect|angler-ptbl|iommu sec: pgtable|VFE46|CSI[DP]|phy2 version|VFE0 version|mode_select|rear (standby|model|[0-9a-f]+ ID)|front ID|vfe-bus|fda4|secure init|Unhandled context|iommu fault|unhandled fault|camss.*(failed|timeout|error)|Oops|paging request|unknown symbol|overflow|violation' | tail -165 || :
 	grep -Ei 'camss|fda0|fda4|001[0a]|angler' /sys/kernel/debug/devices_deferred 2>/dev/null || :
 	grep -Ei 'cci|csid|csiphy|vfe|ispif|qcom-iommu' /proc/interrupts || :
 }
