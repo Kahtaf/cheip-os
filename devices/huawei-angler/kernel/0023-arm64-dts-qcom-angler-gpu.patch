@@ -1,0 +1,88 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: opt-in Angler VN2 A430 device tree
+
+Give the GPU, its SMMU and OCMEM a common supplier. Request only the
+validated 180 MHz starting point and expose both nonsecure contexts.
+The stock build still uses the rev-101 DT. Build this DT explicitly
+for board 8023 after enabling the power, GPU and OCMEM modules.
+
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-gpu.dts
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Opt-in VN2 render node alongside the original simpledrm display. */
++#include "msm8994-huawei-angler-rev-101.dts"
++
++&spmi_bus {
++	gpu_pmic: pmic@3 {};
++};
++
++/ {
++	oxili: gpu-power {
++		compatible = "qcom,msm8994-gpu-power";
++		#power-domain-cells = <0>;
++		power-domains = <&rpmpd MSM8994_VDDGFX>, <&rpmpd MSM8994_VDDCX_AO>,
++				<&mmcc OXILI_GX_GDSC>, <&mmcc OXILI_CX_GDSC>;
++		power-domain-names = "gfx", "cxrail", "gx", "cx";
++		clocks = <&mmcc OXILI_GFX3D_CLK>, <&mmcc OXILICX_AHB_CLK>,
++			 <&mmcc OXILI_RBBMTIMER_CLK>, <&rpmcc RPM_SMD_GFX3D_CLK_SRC>;
++		clock-names = "core", "iface", "rbbmtimer", "source";
++		qcom,s2-pmic = <&gpu_pmic>;
++	};
++};
++
++&ocmem {
++	compatible = "qcom,msm8994-ocmem";
++	power-domains = <&oxili>;
++};
++
++&soc {
++	gpu: gpu@fdb00000 {
++		compatible = "qcom,adreno-430.1", "qcom,adreno";
++		reg = <0xfdb00000 0x40000>;
++		reg-names = "kgsl_3d0_reg_memory";
++		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "kgsl_3d0_irq";
++		clocks = <&mmcc OXILI_GFX3D_CLK>, <&mmcc OXILICX_AHB_CLK>,
++			 <&mmcc OXILI_RBBMTIMER_CLK>;
++		clock-names = "core", "iface", "rbbmtimer";
++		sram = <&gmu_sram>;
++		power-domains = <&oxili>;
++		qcom,headless;
++		iommus = <&gpu_iommu 0>, <&gpu_iommu 1>;
++		operating-points-v2 = <&gpu_opp_table>;
++		#cooling-cells = <2>;
++
++		gpu_opp_table: opp-table {
++			compatible = "operating-points-v2";
++			opp-180000000 {
++				opp-hz = /bits/ 64 <180000000>;
++				opp-level = <4>;
++			};
++		};
++	};
++
++	gpu_iommu: iommu@fdb10000 {
++		compatible = "qcom,msm8994-gpu-iommu";
++		reg = <0xfdb10000 0x2600>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		#iommu-cells = <1>;
++		ranges = <0 0xfdb18000 0x2000>;
++		clocks = <&mmcc OXILICX_AHB_CLK>, <&mmcc OXILI_GFX3D_CLK>;
++		clock-names = "iface", "tbu";
++		power-domains = <&oxili>;
++		qcom,iommu-secure-id = <18>;
++
++		iommu-ctx@0 {
++			compatible = "qcom,msm-iommu-v1-ns";
++			reg = <0 0x1000>;
++			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
++		};
++		iommu-ctx@1000 {
++			compatible = "qcom,msm-iommu-v1-ns";
++			reg = <0x1000 0x1000>;
++			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>;
++		};
++	};
++};
