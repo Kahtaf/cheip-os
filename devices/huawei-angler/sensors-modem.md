@@ -208,7 +208,7 @@ Start with the proven QUAT MI2S playback path, mute before switching and
 verify receiver gain independently. Never apply speaker gain at the ear.
 The [VN2 sound DT](https://github.com/LineageOS/android_kernel_huawei_angler/blob/lineage-15.1/arch/arm64/boot/dts/huawei/huawei_msm8994_angler_vn2/huawei-audio.dtsi) routes handset AMIC1 via bias 1 and headset AMIC2 via
 bias 2, with PM8994 GPIO2 headset mic switching. Confirm the actual
-capture route against mixer settings. [Tomtom ID](audio-slimbus.md)
+capture route against mixer settings. [Tomtom ID](audio.md#slimbus-and-tomtom)
 proves PIO control only. Mainline lacks WCD9330 ASoC support. Keep the
 SCM grant and Q6ASM pool, add SLIMBUS_0 TX/RX backends, Q6ASM capture,
 codec port mapping, ADC/decimator, headphone bias and MBHC jack detection.

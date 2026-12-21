@@ -21,7 +21,9 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 
 The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth controller with ROM LE discovery. [Front camera identification](camera-stage1.md) is a manual test. The three matching modules are built in the camera subdirectory of the output.
 
-Missing: audio, modem, camera streaming, brightness,
+[Speaker playback](audio.md) on VN2 was verified by hardware pointer, not by ear. The default image includes the ALSA route and volume control.
+
+Missing: headphones, microphone, modem, camera streaming, brightness,
 suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
 estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 
@@ -94,7 +96,7 @@ The way back: flash a factory image from Google (`flash-all`).
 ## Next
 
 1. Native panel driver, brightness and GPU power management.
-2. Suspend, audio and modem.
+2. Suspend, headset audio and modem.
 3. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
    (`lk2nd/A57.md`); rail management and the other three are missing. Then
    cpufreq instead of a fixed clock.

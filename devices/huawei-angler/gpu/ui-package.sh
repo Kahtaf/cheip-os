@@ -27,6 +27,7 @@ $MK -s modules_prepare
 cp vmlinux.symvers Module.symvers
 build_camera_modules
 sh "$D/files/angler-sensors-package.sh" "$R/ui"
+sh "$D/files/angler-speaker-package.sh" "$R/ui/audio"
 mkdir "$R/ui/camera"
 for module in i2c-qcom-cci angler-rails angler-front; do
 	cp "$OUT/camera/$module.ko" "$R/ui/camera/"

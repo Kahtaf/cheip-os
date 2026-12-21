@@ -1,6 +1,8 @@
 #!/bin/sh
 # Called from pre-init. A missing or failed GPU must not block OpenRC.
 G=/angler-gpu
+# Start after the GPU attempt, including software fallback. Never hold PID 1.
+trap 'sh "$G/audio/angler-speaker.sh" </dev/null >"$G/audio/log" 2>&1 &' EXIT
 # OpenRC appends to this log across boots. Skip every pre-existing byte
 # when checking this session, including on a RAM overlay of userdata.
 logfile=/var/log/cheip-shell.log

@@ -35,8 +35,9 @@ if [ ! -b "$dev" ]; then
 fi
 [ -b "$dev" ] && grep -qx PARTNAME=vendor "/sys/class/block/${dev##*/}/uevent" ||
 	fail "Missing vendor partition. Check ls -l /dev/disk/by-partlabel"
-mkdir -p /lib/firmware
-mnt=$(mktemp -d /lib/firmware/angler-adsp.XXXXXX)
+fw=${ANGLER_FW_DIR:-/lib/firmware}
+mkdir -p "$fw"
+mnt=$(mktemp -d "$fw/angler-adsp.XXXXXX")
 mounted=no
 cleanup() {
 	if [ "$mounted" = yes ]; then umount "$mnt" || return 1; fi
@@ -54,7 +55,7 @@ segments=$(find "$dir" -iname 'adsp.b[0-9][0-9]' | wc -l)
 echo "Reading $dev: $mdt and $segments segments"
 # Firmware goes away after this synchronous boot. Don't restart on a crash.
 echo disabled > "$rp/recovery"
-echo "${dir#/lib/firmware/}/adsp.mdt" > "$rp/firmware"
+echo "${dir#"$fw"/}/adsp.mdt" > "$rp/firmware"
 if ! echo start > "$rp/state"; then report; fail "ADSP boot failed"; fi
 for i in 1 2 3 4 5 6 7 8 9 10; do
 	sleep 1

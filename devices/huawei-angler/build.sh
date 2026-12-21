@@ -5,7 +5,7 @@
 #   docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh devices/huawei-angler/build.sh
 # Output in devices/huawei-angler/out (or $OUT): boot.img, Image.gz-dtb, mem, cyc,
 # angler_mx.ko, angler_s8.ko.
-# Default VN2 rootfs boots use the A430 with software fallback.
+# Default VN2 boots include the A430 with software fallback and Q6 speakers.
 # GPU_UI=0 selects the CPU recovery build for the original board list.
 # GPU_TEST=1 builds only the RAM-bootable board 8023 render test.
 set -eu
@@ -79,6 +79,7 @@ $MK -j"$(nproc)" Image.gz qcom/msm8994-huawei-angler-rev-101.dtb qcom/msm8994-hu
 $MK modules_prepare >/dev/null
 cp vmlinux.symvers Module.symvers
 build_camera_modules
+sh "$HERE/files/angler-speaker-package.sh" "$OUT/audio"
 rm -rf "$W/mx"; cp -r "$HERE/cpuclk/mx" "$W/mx"
 $MK M="$W/mx" modules
 for m in angler_mx angler_s8; do llvm-strip --strip-debug "$W/mx/$m.ko" -o "$OUT/$m.ko"; done

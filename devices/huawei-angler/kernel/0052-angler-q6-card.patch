@@ -22,7 +22,7 @@
 +obj-$(CONFIG_SND_SOC_ANGLER) += angler.o
 --- /dev/null
 +++ b/sound/soc/qcom/angler.c
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,117 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/module.h>
 +#include <linux/platform_device.h>
@@ -80,6 +80,18 @@
 +	return 0;
 +}
 +
++/* No speaker protection yet. Keep both amps at or below +2 dB. */
++static int angler_limit_gain(struct snd_soc_card *card)
++{
++	int ret;
++
++	ret = snd_soc_limit_volume(card, "Left Speaker Volume", 8);
++	if (ret)
++		return ret;
++
++	return snd_soc_limit_volume(card, "Right Speaker Volume", 8);
++}
++
 +static int angler_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -93,6 +105,7 @@
 +	card->owner = THIS_MODULE;
 +	card->dev = dev;
 +	card->driver_name = "angler";
++	card->late_probe = angler_limit_gain;
 +	ret = qcom_snd_parse_of(card);
 +	if (ret)
 +		return ret;

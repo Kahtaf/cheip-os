@@ -6,8 +6,11 @@ R=${1:?staging directory}
 target=${2:-msm8994-huawei-angler-gpu}
 mkdir -p "$R/lib/firmware/qcom"
 set -- drivers/gpu/drm/display/drm_display_helper.ko drivers/gpu/drm/drm_exec.ko \
-	drivers/gpu/drm/scheduler/gpu-sched.ko drivers/soc/qcom/mdt_loader.ko \
+	drivers/gpu/drm/scheduler/gpu-sched.ko \
 	drivers/soc/qcom/msm8994-gpu-power.ko drivers/soc/qcom/ocmem.ko drivers/gpu/drm/msm/msm.ko
+if grep -qx CONFIG_QCOM_MDT_LOADER=m .config; then
+	set -- "$@" drivers/soc/qcom/mdt_loader.ko
+fi
 make -s -j"$(nproc)" ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld qcom/"$target".dtb
 make -s -j"$(nproc)" ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld "$@"
 for module do

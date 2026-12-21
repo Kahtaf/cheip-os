@@ -10,7 +10,7 @@ for n in $(seq 1 80); do
 	sleep 0.1
 done
 test "$(cat /sys/bus/platform/drivers/qcom-rpmpd/*/state_synced)" = 1
-for mod in drm_display_helper drm_exec gpu-sched mdt_loader msm8994-gpu-power ocmem msm; do
+for mod in drm_display_helper drm_exec gpu-sched msm8994-gpu-power ocmem msm; do
 	echo "loading $mod"
 	insmod "$G/lib/$mod.ko"
 done
