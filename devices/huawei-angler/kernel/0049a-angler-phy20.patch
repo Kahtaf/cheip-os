@@ -1,0 +1,56 @@
+From: Cheip OS angler port
+Subject: [PATCH] camss: set Angler PHY2 20 nm lane controls
+
+Match LineageOS android_kernel_huawei_angler e8c57cdbe230 camera_v2.
+
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
+@@ -8,9 +8,11 @@
+  * Copyright (C) 2016-2018 Linaro Ltd.
+  */
+ 
++#include "camss.h"
+ #include "camss-csiphy.h"
+ 
+ #include <linux/delay.h>
++#include <linux/of.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ 
+@@ -101,6 +103,9 @@
+ 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
+ 	u8 settle_cnt;
+ 	u8 val, l = 0;
++	bool angler = csiphy->id == 2 && lane_mask == 0x7 &&
++		of_device_is_compatible(csiphy->camss->dev->of_node,
++					"huawei,angler-vfe46");
+ 	int i = 0;
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+@@ -118,7 +123,9 @@
+ 	writel_relaxed(val, csiphy->base + CAMSS_CSI_PHY_GLBL_RESET);
+ 
+ 	for (i = 0; i <= c->num_data; i++) {
+-		if (i == c->num_data)
++		if (angler)
++			l = i;
++		else if (i == c->num_data)
+ 			l = CAMSS_CSI_PHY_LN_CLK;
+ 		else
+ 			l = c->data[i].pos;
+@@ -131,6 +138,15 @@
+ 			       CAMSS_CSI_PHY_INTERRUPT_MASKn(l));
+ 		writel_relaxed(0x3f, csiphy->base +
+ 			       CAMSS_CSI_PHY_INTERRUPT_CLEARn(l));
++
++		/* Angler v3.1.1 uses the 20 nm PHY despite revision 0x10.
++		 * For physical lanes 0/1/2 (data, clock, data) the stock
++		 * ascending-lane loop writes MISC1 values 0/4/8.
++		 */
++		if (angler) {
++			writel_relaxed(l * 4, csiphy->base + 0x28 + 0x40 * l);
++			writel_relaxed(0x17, csiphy->base + 0x1c + 0x40 * l);
++		}
+ 	}
+ }
+ 
