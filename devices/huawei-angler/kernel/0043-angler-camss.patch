@@ -1,22 +1,467 @@
 From: Cheip OS angler port
-Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enabling DMA
+Subject: [PATCH] media: camss: add Angler 20 nm PHY2 and CSID2 with VFE46 RDI
 
---- a/drivers/media/platform/qcom/camss/camss.h
-+++ b/drivers/media/platform/qcom/camss/camss.h
-@@ -96,6 +96,7 @@
+Based on LineageOS android_kernel_huawei_angler e8c57cdbe230 camera_v2
+and the Angler IMX179 module CSI descriptor (mask 7, assign 0x4320,
+settle 27). Only enable RDI with a translated DMA domain.
+
+--- a/drivers/media/platform/qcom/camss/Makefile
++++ b/drivers/media/platform/qcom/camss/Makefile
+@@ -13,7 +13,7 @@
+ 		camss-csiphy-3ph-1-0.o \
+ 		camss-csiphy.o \
+ 		camss-ispif.o \
+-		camss-vfe-4-1.o \
++		camss-vfe-4-6.o camss-vfe-4-1.o \
+ 		camss-vfe-4-7.o \
+ 		camss-vfe-4-8.o \
+ 		camss-vfe-17x.o \
+--- a/drivers/media/platform/qcom/camss/camss-csid-4-1.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-4-1.c
+@@ -99,7 +99,12 @@
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_0);
  
- struct camss_resources {
- 	enum camss_version version;
-+	bool topology_only;
- 	const char *pd_name;
- 	const struct camss_subdev_resources *csiphy_res;
- 	const struct camss_subdev_resources *csid_res;
+ 			val = phy->csiphy_id << 17;
+-			val |= 0x9;
++			if (csid->id == 2 &&
++			    of_device_is_compatible(csid->camss->dev->of_node,
++						    "huawei,angler-vfe46"))
++				val |= 0xf;
++			else
++				val |= 0x9;
+ 
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_1);
+ 		}
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -680,7 +680,13 @@
+ 	struct csid_device *csid = v4l2_get_subdevdata(sd);
+ 	struct camss *camss = csid->camss;
+ 	struct device *dev = camss->dev;
++	unsigned int parent = csid->id;
+ 	int ret = 0;
++
++	/* Angler routes CSID2 through ISPIF to its only enabled VFE. */
++	if (of_device_is_compatible(dev->of_node, "huawei,angler-vfe46")) {
++		parent = 0;
++	}
+ 
+ 	if (on) {
+ 		/*
+@@ -688,19 +694,19 @@
+ 		 * switching on the CSID. Do so unconditionally, as there is no
+ 		 * drawback in following the same powering order on older SoCs.
+ 		 */
+-		ret = csid->res->parent_dev_ops->get(camss, csid->id);
++		ret = csid->res->parent_dev_ops->get(camss, parent);
+ 		if (ret < 0)
+ 			return ret;
+ 
+ 		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret < 0)
+-			return ret;
++			goto put_parent;
+ 
+ 		ret = regulator_bulk_enable(csid->num_supplies,
+ 					    csid->supplies);
+ 		if (ret < 0) {
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		ret = csid_set_clock_rates(csid);
+@@ -708,7 +714,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
+@@ -716,7 +722,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		csid->phy.need_vc_update = true;
+@@ -730,7 +736,7 @@
+ 			regulator_bulk_disable(csid->num_supplies,
+ 					       csid->supplies);
+ 			pm_runtime_put_sync(dev);
+-			return ret;
++			goto put_parent;
+ 		}
+ 
+ 		csid->res->hw_ops->hw_version(csid);
+@@ -740,7 +746,8 @@
+ 		regulator_bulk_disable(csid->num_supplies,
+ 				       csid->supplies);
+ 		pm_runtime_put_sync(dev);
+-		csid->res->parent_dev_ops->put(camss, csid->id);
++		put_parent:
++		csid->res->parent_dev_ops->put(camss, parent);
+ 	}
+ 
+ 	return ret;
+@@ -1289,6 +1296,10 @@
+ 		lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+ 		csid->phy.lane_cnt = lane_cfg->num_data;
+ 		csid->phy.lane_assign = csid_get_lane_assign(lane_cfg);
++		/* The inactive selectors must retain the stock mapping. */
++		if (of_device_is_compatible(csid->camss->dev->of_node, "huawei,angler-vfe46") &&
++		    csid->id == 2 && csid->phy.lane_cnt == 2 && csid->phy.lane_assign == 0x20)
++			csid->phy.lane_assign = 0x4320;
+ 	}
+ 	/* Decide which virtual channels to enable based on which source pads are enabled */
+ 	if (local->flags & MEDIA_PAD_FL_SOURCE) {
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
+@@ -8,9 +8,11 @@
+  * Copyright (C) 2016-2018 Linaro Ltd.
+  */
+ 
++#include "camss.h"
+ #include "camss-csiphy.h"
+ 
+ #include <linux/delay.h>
++#include <linux/of.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ 
+@@ -101,9 +103,12 @@
+ 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
+ 	u8 settle_cnt;
+ 	u8 val, l = 0;
++	bool angler = csiphy->id == 2 && lane_mask == 0x7 &&
++		of_device_is_compatible(csiphy->camss->dev->of_node,
++					"huawei,angler-vfe46");
+ 	int i = 0;
+ 
+-	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
++	settle_cnt = angler ? 27 : csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
+ 	writel_relaxed(0x1, csiphy->base +
+ 		       CAMSS_CSI_PHY_GLBL_T_INIT_CFG0);
+@@ -118,7 +123,9 @@
+ 	writel_relaxed(val, csiphy->base + CAMSS_CSI_PHY_GLBL_RESET);
+ 
+ 	for (i = 0; i <= c->num_data; i++) {
+-		if (i == c->num_data)
++		if (angler)
++			l = i;
++		else if (i == c->num_data)
+ 			l = CAMSS_CSI_PHY_LN_CLK;
+ 		else
+ 			l = c->data[i].pos;
+@@ -131,6 +138,15 @@
+ 			       CAMSS_CSI_PHY_INTERRUPT_MASKn(l));
+ 		writel_relaxed(0x3f, csiphy->base +
+ 			       CAMSS_CSI_PHY_INTERRUPT_CLEARn(l));
++
++		/* Angler v3.1.1 uses the 20 nm PHY despite revision 0x10.
++		 * For physical lanes 0/1/2 (data, clock, data) the stock
++		 * ascending-lane loop writes MISC1 values 0/4/8.
++		 */
++		if (angler) {
++			writel_relaxed(l * 4, csiphy->base + 0x28 + 0x40 * l);
++			writel_relaxed(0x17, csiphy->base + 0x1c + 0x40 * l);
++		}
+ 	}
+ }
+ 
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-1.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-1.c
+@@ -210,6 +210,92 @@
+ #define MSM_VFE_VFE0_UB_SIZE 1023
+ #define MSM_VFE_VFE0_UB_SIZE_RDI (MSM_VFE_VFE0_UB_SIZE / 3)
+ 
++#ifdef ANGLER_VFE46
++/* VFE46 has the later IRQ block but still uses 0x24-byte write masters. */
++#undef VFE_0_GLOBAL_RESET_CMD
++#define VFE_0_GLOBAL_RESET_CMD	0x018
++#undef VFE_0_CGC_OVERRIDE_1
++#define VFE_0_CGC_OVERRIDE_1	0x03c
++#undef VFE_0_IRQ_CMD
++#define VFE_0_IRQ_CMD	0x058
++#undef VFE_0_IRQ_MASK_0
++#define VFE_0_IRQ_MASK_0	0x05c
++#undef VFE_0_IRQ_MASK_1
++#define VFE_0_IRQ_MASK_1	0x060
++#undef VFE_0_IRQ_CLEAR_0
++#define VFE_0_IRQ_CLEAR_0	0x064
++#undef VFE_0_IRQ_CLEAR_1
++#define VFE_0_IRQ_CLEAR_1	0x068
++#undef VFE_0_IRQ_STATUS_0
++#define VFE_0_IRQ_STATUS_0	0x06c
++#undef VFE_0_IRQ_STATUS_1
++#define VFE_0_IRQ_STATUS_1	0x070
++#undef VFE_0_IRQ_COMPOSITE_MASK_0
++#define VFE_0_IRQ_COMPOSITE_MASK_0	0x074
++#undef VFE_0_VIOLATION_STATUS
++#define VFE_0_VIOLATION_STATUS	0x07c
++#undef VFE_0_BUS_CMD
++#define VFE_0_BUS_CMD	0x080
++#undef VFE_0_BUS_CFG
++#define VFE_0_BUS_CFG	0x084
++#undef VFE_0_BUS_XBAR_CFG_x
++#define VFE_0_BUS_XBAR_CFG_x(x)	(0x090 + 4 * ((x) / 2))
++#undef VFE_0_BUS_PING_PONG_STATUS
++#define VFE_0_BUS_PING_PONG_STATUS	0x2a8
++#undef VFE_0_BUS_BDG_CMD
++#define VFE_0_BUS_BDG_CMD	0x374
++#undef VFE_0_RDI_CFG_x
++#define VFE_0_RDI_CFG_x(x)	(0x39c + 4 * (x))
++#undef VFE_0_REG_UPDATE
++#define VFE_0_REG_UPDATE	0x3d8
++#undef VFE_0_RDI_CFG_x_RDI_Mr_FRAME_BASED_EN
++#define VFE_0_RDI_CFG_x_RDI_Mr_FRAME_BASED_EN(r)	0
++#undef VFE_0_BUS_BDG_QOS_CFG_0_CFG
++#define VFE_0_BUS_BDG_QOS_CFG_0_CFG	0xaaa9aaa9
++#undef VFE_0_BUS_BDG_QOS_CFG_7_CFG
++#define VFE_0_BUS_BDG_QOS_CFG_7_CFG	0x1aaa9
++#undef VFE_0_BUS_BDG_QOS_CFG_0
++#define VFE_0_BUS_BDG_QOS_CFG_0	0x378
++#undef VFE_0_BUS_BDG_QOS_CFG_1
++#define VFE_0_BUS_BDG_QOS_CFG_1	0x37c
++#undef VFE_0_BUS_BDG_QOS_CFG_2
++#define VFE_0_BUS_BDG_QOS_CFG_2	0x380
++#undef VFE_0_BUS_BDG_QOS_CFG_3
++#define VFE_0_BUS_BDG_QOS_CFG_3	0x384
++#undef VFE_0_BUS_BDG_QOS_CFG_4
++#define VFE_0_BUS_BDG_QOS_CFG_4	0x388
++#undef VFE_0_BUS_BDG_QOS_CFG_5
++#define VFE_0_BUS_BDG_QOS_CFG_5	0x38c
++#undef VFE_0_BUS_BDG_QOS_CFG_6
++#define VFE_0_BUS_BDG_QOS_CFG_6	0x390
++#undef VFE_0_BUS_BDG_QOS_CFG_7
++#define VFE_0_BUS_BDG_QOS_CFG_7	0x394
++#undef VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI0
++#define VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI0	0xc
++#undef VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI1
++#define VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI1	0xd
++#undef VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI2
++#define VFE_0_BUS_XBAR_CFG_x_M_SINGLE_STREAM_SEL_VAL_RDI2	0xe
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_CFG
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_CFG(n)	(0x0a0 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR(n)	(0x0a4 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR(n)	(0x0a8 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_ADDR_CFG
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_ADDR_CFG(n)	(0x0ac + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_UB_CFG
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_UB_CFG(n)	(0x0b0 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_IMAGE_SIZE
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_IMAGE_SIZE(n)	(0x0b4 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_BUFFER_CFG
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_BUFFER_CFG(n)	(0x0b8 + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_FRAMEDROP_PATTERN
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_FRAMEDROP_PATTERN(n)	(0x0bc + 0x24 * (n))
++#undef VFE_0_BUS_IMAGE_MASTER_n_WR_IRQ_SUBSAMPLE_PATTERN
++#define VFE_0_BUS_IMAGE_MASTER_n_WR_IRQ_SUBSAMPLE_PATTERN(n)	(0x0c0 + 0x24 * (n))
++#endif
++
+ static u16 vfe_get_ub_size(u8 vfe_id)
+ {
+ 	if (vfe_id == 0)
+@@ -244,7 +330,10 @@
+ 			 VFE_0_GLOBAL_RESET_CMD_CAMIF		|
+ 			 VFE_0_GLOBAL_RESET_CMD_CORE;
+ 
+-	writel_relaxed(reset_bits, vfe->base + VFE_0_GLOBAL_RESET_CMD);
++	#ifdef ANGLER_VFE46
++	writel(BIT(31), vfe->base + VFE_0_IRQ_MASK_0);
++#endif
++	writel(reset_bits, vfe->base + VFE_0_GLOBAL_RESET_CMD);
+ }
+ 
+ static void vfe_halt_request(struct vfe_device *vfe)
+@@ -268,13 +357,19 @@
+ 			    1 << VFE_0_BUS_IMAGE_MASTER_n_WR_CFG_WR_PATH_SHIFT);
+ }
+ 
++#ifdef ANGLER_VFE46
++#define VFE_FRAME_CTRL(wm) VFE_0_BUS_IMAGE_MASTER_n_WR_ADDR_CFG(wm)
++#else
++#define VFE_FRAME_CTRL(wm) VFE_0_BUS_IMAGE_MASTER_n_WR_CFG(wm)
++#endif
++
+ static void vfe_wm_frame_based(struct vfe_device *vfe, u8 wm, u8 enable)
+ {
+ 	if (enable)
+-		vfe_reg_set(vfe, VFE_0_BUS_IMAGE_MASTER_n_WR_CFG(wm),
++		vfe_reg_set(vfe, VFE_FRAME_CTRL(wm),
+ 			1 << VFE_0_BUS_IMAGE_MASTER_n_WR_CFG_FRM_BASED_SHIFT);
+ 	else
+-		vfe_reg_clr(vfe, VFE_0_BUS_IMAGE_MASTER_n_WR_CFG(wm),
++		vfe_reg_clr(vfe, VFE_FRAME_CTRL(wm),
+ 			1 << VFE_0_BUS_IMAGE_MASTER_n_WR_CFG_FRM_BASED_SHIFT);
+ }
+ 
+@@ -390,7 +485,11 @@
+ static void vfe_bus_enable_wr_if(struct vfe_device *vfe, u8 enable)
+ {
+ 	if (enable)
++#ifdef ANGLER_VFE46
++		writel_relaxed(1, vfe->base + VFE_0_BUS_CFG);
++#else
+ 		writel_relaxed(0x10000009, vfe->base + VFE_0_BUS_CFG);
++#endif
+ 	else
+ 		writel_relaxed(0, vfe->base + VFE_0_BUS_CFG);
+ }
+@@ -746,7 +845,13 @@
+ 
+ static void vfe_set_ds(struct vfe_device *vfe)
+ {
+-	/* empty */
++#ifdef ANGLER_VFE46
++	int i;
++
++	for (i = 0; i < 16; i++)
++		writel_relaxed(0xcccc1111, vfe->base + 0xbd8 + 4 * i);
++	writel_relaxed(0x103, vfe->base + 0xc18);
++#endif
+ }
+ 
+ static void vfe_set_cgc_override(struct vfe_device *vfe, u8 wm, u8 enable)
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Only the gen1 RDI path is shared. No PIX line on the Angler target. */
++#define ANGLER_VFE46
++#define vfe_ops_4_1 vfe_ops_4_6
++#include "camss-vfe-4-1.c"
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -239,6 +239,7 @@
+ extern const struct camss_formats vfe_formats_pix_845;
+ 
+ extern const struct vfe_hw_ops vfe_ops_4_1;
++extern const struct vfe_hw_ops vfe_ops_4_6;
+ extern const struct vfe_hw_ops vfe_ops_4_7;
+ extern const struct vfe_hw_ops vfe_ops_4_8;
+ extern const struct vfe_hw_ops vfe_ops_170;
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -8,6 +8,7 @@
+  * Copyright (C) 2015-2018 Linaro Ltd.
+  */
+ #include <linux/slab.h>
++#include <linux/of.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-dev.h>
+ #include <media/v4l2-device.h>
+@@ -159,6 +160,32 @@
+ 		if (!sgt)
+ 			return -EFAULT;
+ 
++		if (of_device_is_compatible(video->camss->dev->of_node, "huawei,angler-vfe46")) {
++			struct device *dev = vb->vb2_queue->dev;
++			struct scatterlist *sg;
++			dma_addr_t start = sg_dma_address(sgt->sgl);
++			size_t need = format->plane_fmt[i].sizeimage;
++			size_t bytes = 0;
++			int j;
++
++			/* VFE46 needs a single 32-bit IOVA span, not contiguous RAM.
++			 * Use the negotiated size including stride and padding.
++			 */
++			for_each_sgtable_dma_sg(sgt, sg, j) {
++				if (sg_dma_address(sg) != start + bytes) {
++					dev_err(dev, "angler-vb2 buffer=%u IOVA gap at segment %d\n",
++						vb->index, j);
++					return -EINVAL;
++				}
++				bytes += sg_dma_len(sg);
++			}
++			if (!need || vb2_plane_size(vb, i) < need || bytes < need ||
++			    start > U32_MAX || bytes - 1 > U32_MAX - start) {
++				dev_err(dev, "angler-vb2 buffer=%u invalid span mapped=%zu need=%zu plane=%lu\n",
++					vb->index, bytes, need, (unsigned long)vb2_plane_size(vb, i));
++				return -EINVAL;
++			}
++		}
+ 		buffer->addr[i] = sg_dma_address(sgt->sgl);
+ 	}
+ 
+@@ -225,6 +252,23 @@
+ 	return 0;
+ }
+ 
++static void video_unwind_angler(struct video_device *vdev,
++				struct media_entity *failed)
++{
++	struct media_entity *entity = &vdev->entity;
++
++	/* Stop in the same downstream-to-upstream order as STREAMOFF. */
++	while (entity->pads[0].flags & MEDIA_PAD_FL_SINK) {
++		struct media_pad *pad = media_pad_remote_pad_first(&entity->pads[0]);
++
++		if (!pad || pad->entity == failed ||
++		    !is_media_entity_v4l2_subdev(pad->entity))
++			break;
++		entity = pad->entity;
++		v4l2_subdev_call(media_entity_to_v4l2_subdev(entity), video, s_stream, 0);
++	}
++}
++
+ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+@@ -258,8 +302,11 @@
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+-		if (ret < 0 && ret != -ENOIOCTLCMD)
++		if (ret < 0 && ret != -ENOIOCTLCMD) {
++			if (of_device_is_compatible(video->camss->dev->of_node, "huawei,angler-vfe46"))
++				video_unwind_angler(vdev, entity);
+ 			goto error;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -299,7 +346,8 @@
+ 
+ 		if (ret) {
+ 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+-			return;
++			if (!of_device_is_compatible(video->camss->dev->of_node, "huawei,angler-vfe46"))
++				return;
+ 		}
+ 	}
+ 
 --- a/drivers/media/platform/qcom/camss/camss.c
 +++ b/drivers/media/platform/qcom/camss/camss.c
-@@ -116,6 +116,144 @@
+@@ -8,6 +8,7 @@
+  * Copyright (C) 2015-2018 Linaro Ltd.
+  */
+ #include <linux/clk.h>
++#include <linux/iommu.h>
+ #include <linux/interconnect.h>
+ #include <linux/media-bus-format.h>
+ #include <linux/media.h>
+@@ -17,6 +18,7 @@
+ #include <linux/of_device.h>
+ #include <linux/of_graph.h>
+ #include <linux/pm_runtime.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_domain.h>
+ #include <linux/slab.h>
+ #include <linux/videodev2.h>
+@@ -114,6 +116,144 @@
+ 			.formats = &csid_formats_4_1
+ 		}
  	},
- };
- 
++};
++
 +static const struct camss_subdev_resources csiphy_res_8x94[] = {
 +	/* CSIPHY0 */
 +	{
@@ -57,7 +502,7 @@ Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enablin
 +		.clock_rate = { { 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 100000000, 200000000 } },
++				{ 200000000 } },
 +		.reg = { "csiphy2", "csiphy2_clk_mux" },
 +		.interrupt = { "csiphy2" },
 +		.csiphy = {
@@ -120,7 +565,7 @@ Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enablin
 +				{ 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 100000000, 240000000 },
++				{ 240000000 },
 +				{ 0 },
 +				{ 0 },
 +				{ 0 } },
@@ -153,66 +598,53 @@ Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enablin
 +			.formats = &csid_formats_4_1
 +		}
 +	}
-+};
-+
+ };
+ 
  static const struct camss_subdev_resources ispif_res_8x16 = {
- 	/* ISPIF */
- 	.clock = { "top_ahb", "ahb", "ispif_ahb",
-@@ -3557,6 +3695,40 @@
+@@ -2912,6 +3052,8 @@
+ {
+ 	int ret = 0;
+ 
++	if (of_device_is_compatible(camss->dev->of_node, "huawei,angler-vfe46"))
++		id = 0;
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+ 
+@@ -2923,6 +3065,8 @@
+ 
+ void camss_pm_domain_off(struct camss *camss, int id)
+ {
++	if (of_device_is_compatible(camss->dev->of_node, "huawei,angler-vfe46"))
++		id = 0;
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+ 
+@@ -3557,6 +3701,7 @@
   *
   * Return 0 on success or a negative error code on failure
   */
 +/* Registration-only until the VFE46 register map and IOMMU are validated. */
-+static bool read_versions;
-+module_param(read_versions, bool, 0400);
-+MODULE_PARM_DESC(read_versions, "Read Angler PHY2, CSID2 and VFE0 versions");
-+
-+static int angler_versions(struct camss *camss)
-+{
-+	struct device *dev = camss->dev;
-+	struct clk_bulk_data clocks[] = {
-+		{ .id = "top_ahb" }, { .id = "ahb" }, { .id = "ispif_ahb" },
-+		{ .id = "csi2_ahb" }, { .id = "csi2" }, { .id = "csi2_phy" },
-+		{ .id = "csiphy2_timer" }, { .id = "csi2_rdi" }, { .id = "csi2_pix" },
-+		{ .id = "vfe_ahb" }, { .id = "vfe_axi" }, { .id = "vfe0" },
-+		{ .id = "csi_vfe0" },
-+	};
-+	const int count = ARRAY_SIZE(clocks);
-+	int ret;
-+
-+	ret = clk_bulk_get(dev, count, clocks);
-+	if (ret)
-+		return ret;
-+	ret = clk_bulk_prepare_enable(count, clocks);
-+	if (ret)
-+		goto put;
-+	dev_info(dev, "reading CSID2 at CSI %lu Hz\n", clk_get_rate(clocks[4].clk));
-+	dev_info(dev, "CSID2 version %08x\n", readl(camss->csid[2].base));
-+	dev_info(dev, "PHY2 version %08x\n", readl(camss->csiphy[2].base + 0x188));
-+	dev_info(dev, "VFE0 version %08x\n", readl(camss->vfe[0].base));
-+	clk_bulk_disable_unprepare(count, clocks);
-+put:
-+	clk_bulk_put(count, clocks);
-+	return ret;
-+}
-+
  static int camss_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -3610,6 +3782,12 @@
+@@ -3610,6 +3755,16 @@
  	ret = camss_init_subdevices(camss);
  	if (ret < 0)
  		goto err_genpd_cleanup;
 +
-+	if (camss->res->topology_only && read_versions) {
-+		ret = angler_versions(camss);
-+		if (ret)
++	if (of_device_is_compatible(dev->of_node, "huawei,angler-vfe46")) {
++		struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++
++		if (!domain || domain->type != IOMMU_DOMAIN_DMA) {
++			dev_err(dev, "VFE46 requires a translated DMA domain\n");
++			ret = -ENODEV;
 +			goto err_genpd_cleanup;
++		}
 +	}
  
  	ret = dma_set_mask_and_coherent(dev, 0xffffffff);
  	if (ret)
-@@ -3714,6 +3892,29 @@
+@@ -3714,6 +3869,54 @@
  
  	camss_genpd_cleanup(camss);
  }
@@ -227,13 +659,38 @@ Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enablin
 +};
 +
 +/* Use the four-line ISPIF layout and expose VFE0 RDI nodes only. */
-+static const struct camss_resources msm8994_resources = {
++static const struct camss_subdev_resources vfe_res_8x94[] = {
++	/* VFE0 */
++	{
++		.regulators = {},
++		.clock = { "top_ahb", "vfe0", "csi_vfe0",
++			   "vfe_ahb", "vfe_axi", "ahb" },
++		.clock_rate = { { 0 },
++				{ 320000000 },
++				{ 0 },
++				{ 0 },
++				{ 0 },
++				{ 0 },
++				{ 0 },
++				{ 0 },
++				{ 0 } },
++		.reg = { "vfe0" },
++		.interrupt = { "vfe0" },
++		.vfe = {
++			.line_num = 3,
++			.hw_ops = &vfe_ops_4_6,
++			.formats_rdi = &vfe_formats_rdi_8x16,
++			.formats_pix = &vfe_formats_pix_8x16
++		}
++	}
++};
++
++static const struct camss_resources angler_resources = {
 +	.version = CAMSS_8x53,
-+	.topology_only = true,
 +	.csiphy_res = csiphy_res_8x94,
 +	.csid_res = csid_res_8x94,
 +	.ispif_res = &ispif_res_8x94,
-+	.vfe_res = vfe_res_8x16,
++	.vfe_res = vfe_res_8x94,
 +	.csiphy_num = ARRAY_SIZE(csiphy_res_8x94),
 +	.csid_num = ARRAY_SIZE(csid_res_8x94),
 +	.vfe_num = 1,
@@ -242,275 +699,55 @@ Subject: [PATCH] media: map Angler CAMSS graph and read revisions before enablin
  
  static const struct camss_resources msm8916_resources = {
  	.version = CAMSS_8x16,
-@@ -3862,6 +4063,7 @@
+@@ -3862,6 +4065,7 @@
  };
  
  static const struct of_device_id camss_dt_match[] = {
-+	{ .compatible = "qcom,msm8994-camss", .data = &msm8994_resources },
++	{ .compatible = "huawei,angler-vfe46", .data = &angler_resources },
  	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
  	{ .compatible = "qcom,msm8953-camss", .data = &msm8953_resources },
  	{ .compatible = "qcom,msm8996-camss", .data = &msm8996_resources },
---- a/drivers/media/platform/qcom/camss/camss-video.c
-+++ b/drivers/media/platform/qcom/camss/camss-video.c
-@@ -123,6 +123,9 @@
- 	const struct v4l2_pix_format_mplane *format =
- 						&video->active_fmt.fmt.pix_mp;
- 	unsigned int i;
+@@ -3927,7 +4131,42 @@
+ 	},
+ };
+ 
+-module_platform_driver(qcom_camss_driver);
++/* Populate VFE and its SMMU only when userspace loads CAMSS. */
++static int angler_camera_probe(struct platform_device *pdev)
++{
++	return devm_of_platform_populate(&pdev->dev);
++}
 +
-+	if (video->camss->res->topology_only)
-+		return -EOPNOTSUPP;
- 
- 	if (*num_planes) {
- 		if (*num_planes != format->num_planes)
-@@ -599,7 +602,7 @@
- 
- 	file->private_data = vfh;
- 
--	ret = v4l2_pipeline_pm_get(&vdev->entity);
-+	ret = video->camss->res->topology_only ? 0 : v4l2_pipeline_pm_get(&vdev->entity);
- 	if (ret < 0) {
- 		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
- 			ret);
-@@ -622,10 +625,12 @@
- static int video_release(struct file *file)
- {
- 	struct video_device *vdev = video_devdata(file);
-+	struct camss_video *video = video_drvdata(file);
- 
- 	vb2_fop_release(file);
- 
--	v4l2_pipeline_pm_put(&vdev->entity);
-+	if (!video->camss->res->topology_only)
-+		v4l2_pipeline_pm_put(&vdev->entity);
- 
- 	file->private_data = NULL;
- 
---- a/drivers/media/platform/qcom/camss/camss-vfe.c
-+++ b/drivers/media/platform/qcom/camss/camss-vfe.c
-@@ -1817,7 +1817,8 @@
- 	snprintf(vfe->irq_name, sizeof(vfe->irq_name), "%s_%s%d",
- 		 dev_name(dev), MSM_VFE_NAME, id);
- 	ret = devm_request_irq(dev, vfe->irq, vfe->res->hw_ops->isr,
--			       IRQF_TRIGGER_RISING, vfe->irq_name, vfe);
-+			       IRQF_TRIGGER_RISING | (camss->res->topology_only ? IRQF_NO_AUTOEN : 0),
-+			       vfe->irq_name, vfe);
- 	if (ret < 0) {
- 		dev_err(dev, "request_irq failed: %d\n", ret);
- 		return ret;
---- a/drivers/media/platform/qcom/camss/camss-ispif.c
-+++ b/drivers/media/platform/qcom/camss/camss-ispif.c
-@@ -1164,12 +1164,14 @@
- 		 dev_name(dev), MSM_ISPIF_NAME);
- 	if (camss->res->version == CAMSS_8x16)
- 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x16,
--			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
-+			       IRQF_TRIGGER_RISING | (camss->res->topology_only ? IRQF_NO_AUTOEN : 0),
-+			       ispif->irq_name, ispif);
- 	else if (camss->res->version == CAMSS_8x96 ||
- 		 camss->res->version == CAMSS_8x53 ||
- 		 camss->res->version == CAMSS_660)
- 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x96,
--			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
-+			       IRQF_TRIGGER_RISING | (camss->res->topology_only ? IRQF_NO_AUTOEN : 0),
-+			       ispif->irq_name, ispif);
- 	else
- 		ret = -EINVAL;
- 
---- /dev/null
-+++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camss.dts
-@@ -0,0 +1,195 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+#include "msm8994-huawei-angler-camera.dts"
++static const struct of_device_id angler_camera_match[] = {
++	{ .compatible = "huawei,angler-camera" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, angler_camera_match);
 +
-+&{/angler-diagnostics/angler-camera-rails} {
-+	/* Stock CSI and the bootloader's DSI display share L2. */
-+	cam_l2: l2 {
-+		regulator-min-microvolt = <1250000>;
-+		regulator-max-microvolt = <1250000>;
-+		regulator-always-on;
-+	};
-+
-+	cam_l3: l3 {
-+		regulator-min-microvolt = <1250000>;
-+		regulator-max-microvolt = <1250000>;
-+	};
-+
-+	cam_l17: l17 {
-+		regulator-min-microvolt = <2800000>;
-+		regulator-max-microvolt = <2800000>;
-+	};
++static struct platform_driver angler_camera_driver = {
++	.probe = angler_camera_probe,
++	.driver = {
++		.name = "angler-camera",
++		.of_match_table = angler_camera_match,
++	},
 +};
 +
-+&tlmm {
-+	cci0_cam: cci0-camera-state {
-+		pins = "gpio17", "gpio18";
-+		function = "cci_i2c0";
-+		drive-strength = <2>;
-+		bias-disable;
-+	};
-+
-+	mclk0_cam: mclk0-camera-state {
-+		pins = "gpio13";
-+		function = "cam_mclk0";
-+		drive-strength = <4>;
-+		bias-disable;
-+	};
++static struct platform_driver * const camss_drivers[] = {
++	&angler_camera_driver,
++	&qcom_camss_driver,
 +};
 +
-+&{/soc@0/cci@fda0c000/i2c-bus@0} {
-+	camera@1a {
-+		compatible = "huawei,angler-rear-id";
-+		reg = <0x1a>;
-+		pinctrl-names = "default";
-+		pinctrl-0 = <&cci0_cam &mclk0_cam>;
-+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
-+		assigned-clocks = <&mmcc MCLK0_CLK_SRC>;
-+		assigned-clock-rates = <24000000>;
-+		reset-gpios = <&tlmm 92 GPIO_ACTIVE_LOW>;
-+		vdig-supply = <&cam_l3>;
-+		vana-supply = <&cam_l17>;
-+		vio-supply = <&pm8994_lvs1>;
-+	};
-+};
++static int __init camss_init(void)
++{
++	return platform_register_drivers(camss_drivers, ARRAY_SIZE(camss_drivers));
++}
++module_init(camss_init);
 +
-+&{/soc@0/cci@fda0c000/i2c-bus@1/camera@10} {
-+	compatible = "sony,imx179";
-+	orientation = <0>;
-+	rotation = <90>;
-+
-+	port {
-+		front_out: endpoint {
-+			remote-endpoint = <&phy2_in>;
-+			clock-lanes = <1>;
-+			data-lanes = <0 2 3 4>;
-+		};
-+	};
-+};
-+
-+&soc {
-+	camss@fda0ac00 {
-+		compatible = "qcom,msm8994-camss";
-+		power-domains = <&mmcc VFE_GDSC>;
-+		vdda-supply = <&cam_l2>;
-+		assigned-clocks = <&mmcc CSI2_CLK_SRC>, <&mmcc CSI2PHYTIMER_CLK_SRC>,
-+				  <&mmcc VFE0_CLK_SRC>;
-+		assigned-clock-rates = <240000000>, <200000000>, <320000000>;
-+		reg = <0xfda0ac00 0x200>,
-+			<0xfda00030 0x4>,
-+			<0xfda0b000 0x200>,
-+			<0xfda00038 0x4>,
-+			<0xfda0b400 0x200>,
-+			<0xfda00040 0x4>,
-+			<0xfda08000 0x400>,
-+			<0xfda08400 0x400>,
-+			<0xfda08800 0x400>,
-+			<0xfda08c00 0x100>,
-+			<0xfda0a000 0x500>,
-+			<0xfda00020 0x10>,
-+			<0xfda10000 0x1000>;
-+		reg-names = "csiphy0",
-+			"csiphy0_clk_mux",
-+			"csiphy1",
-+			"csiphy1_clk_mux",
-+			"csiphy2",
-+			"csiphy2_clk_mux",
-+			"csid0",
-+			"csid1",
-+			"csid2",
-+			"csid3",
-+			"ispif",
-+			"csi_clk_mux",
-+			"vfe0";
-+		interrupts = <GIC_SPI 78 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 79 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 80 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 51 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 52 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 53 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 54 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 55 IRQ_TYPE_EDGE_RISING>,
-+			<GIC_SPI 57 IRQ_TYPE_EDGE_RISING>;
-+		interrupt-names = "csiphy0",
-+			"csiphy1",
-+			"csiphy2",
-+			"csid0",
-+			"csid1",
-+			"csid2",
-+			"csid3",
-+			"ispif",
-+			"vfe0";
-+		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
-+			<&mmcc CAMSS_AHB_CLK>,
-+			<&mmcc CAMSS_ISPIF_AHB_CLK>,
-+			<&mmcc CAMSS_VFE_VFE0_CLK>,
-+			<&mmcc CAMSS_CSI_VFE0_CLK>,
-+			<&mmcc CAMSS_VFE_VFE_AHB_CLK>,
-+			<&mmcc CAMSS_VFE_VFE_AXI_CLK>,
-+			<&mmcc CAMSS_PHY0_CSI0PHYTIMER_CLK>,
-+			<&mmcc CAMSS_PHY1_CSI1PHYTIMER_CLK>,
-+			<&mmcc CAMSS_PHY2_CSI2PHYTIMER_CLK>,
-+			<&mmcc CAMSS_CSI0_AHB_CLK>,
-+			<&mmcc CAMSS_CSI0_CLK>,
-+			<&mmcc CAMSS_CSI0PHY_CLK>,
-+			<&mmcc CAMSS_CSI0PIX_CLK>,
-+			<&mmcc CAMSS_CSI0RDI_CLK>,
-+			<&mmcc CAMSS_CSI1_AHB_CLK>,
-+			<&mmcc CAMSS_CSI1_CLK>,
-+			<&mmcc CAMSS_CSI1PHY_CLK>,
-+			<&mmcc CAMSS_CSI1PIX_CLK>,
-+			<&mmcc CAMSS_CSI1RDI_CLK>,
-+			<&mmcc CAMSS_CSI2_AHB_CLK>,
-+			<&mmcc CAMSS_CSI2_CLK>,
-+			<&mmcc CAMSS_CSI2PHY_CLK>,
-+			<&mmcc CAMSS_CSI2PIX_CLK>,
-+			<&mmcc CAMSS_CSI2RDI_CLK>,
-+			<&mmcc CAMSS_CSI3_AHB_CLK>,
-+			<&mmcc CAMSS_CSI3_CLK>,
-+			<&mmcc CAMSS_CSI3PHY_CLK>,
-+			<&mmcc CAMSS_CSI3PIX_CLK>,
-+			<&mmcc CAMSS_CSI3RDI_CLK>;
-+		clock-names = "top_ahb",
-+			"ahb",
-+			"ispif_ahb",
-+			"vfe0",
-+			"csi_vfe0",
-+			"vfe_ahb",
-+			"vfe_axi",
-+			"csiphy0_timer",
-+			"csiphy1_timer",
-+			"csiphy2_timer",
-+			"csi0_ahb",
-+			"csi0",
-+			"csi0_phy",
-+			"csi0_pix",
-+			"csi0_rdi",
-+			"csi1_ahb",
-+			"csi1",
-+			"csi1_phy",
-+			"csi1_pix",
-+			"csi1_rdi",
-+			"csi2_ahb",
-+			"csi2",
-+			"csi2_phy",
-+			"csi2_pix",
-+			"csi2_rdi",
-+			"csi3_ahb",
-+			"csi3",
-+			"csi3_phy",
-+			"csi3_pix",
-+			"csi3_rdi";
-+		ports {
-+			#address-cells = <1>;
-+			#size-cells = <0>;
-+
-+			port@2 {
-+				reg = <2>;
-+				phy2_in: endpoint {
-+					remote-endpoint = <&front_out>;
-+					clock-lanes = <1>;
-+					data-lanes = <0 2 3 4>;
-+				};
-+			};
-+		};
-+	};
-+};
++static void __exit camss_exit(void)
++{
++	platform_unregister_drivers(camss_drivers, ARRAY_SIZE(camss_drivers));
++}
++module_exit(camss_exit);
+ 
+ MODULE_ALIAS("platform:qcom-camss");
+ MODULE_DESCRIPTION("Qualcomm Camera Subsystem driver");

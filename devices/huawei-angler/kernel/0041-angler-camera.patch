@@ -1,0 +1,272 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: describe Angler front camera, CCI and VFE0
+
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "msm8994-huawei-angler-rev-101.dts"
++
++&rpm_requests {
++	regulators-0 {
++		pm8994_l25: l25 {
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++		};
++
++		pm8994_l29: l29 {
++			regulator-min-microvolt = <2700000>;
++			regulator-max-microvolt = <2700000>;
++		};
++
++		pm8994_lvs1: lvs1 {};
++		/* Stock CSI and the bootloader's DSI display share L2. */
++		cam_l2: l2 {
++			regulator-min-microvolt = <1250000>;
++			regulator-max-microvolt = <1250000>;
++			regulator-always-on;
++		};
++	};
++};
++
++&tlmm {
++	cci1_default: cci1-default-state {
++		pins = "gpio19", "gpio20";
++		function = "cci_i2c1";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	mclk2_default: mclk2-default-state {
++		pins = "gpio15";
++		function = "cam_mclk2";
++		drive-strength = <4>;
++		bias-disable;
++	};
++};
++
++&soc {
++	cci@fda0c000 {
++		compatible = "qcom,msm8994-cci";
++		reg = <0xfda0c000 0x1000>;
++		interrupts = <GIC_SPI 50 IRQ_TYPE_EDGE_RISING>;
++		power-domains = <&mmcc CAMSS_TOP_GDSC>;
++		clocks = <&mmcc CAMSS_TOP_AHB_CLK>, <&mmcc CAMSS_CCI_CCI_AHB_CLK>,
++			 <&mmcc CAMSS_CCI_CCI_CLK>, <&mmcc CAMSS_AHB_CLK>;
++		clock-names = "camss_top_ahb", "cci_ahb", "cci", "camss_ahb";
++		assigned-clocks = <&mmcc CCI_CLK_SRC>;
++		assigned-clock-rates = <19200000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cci1_default>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/* Controller reset completion is signalled on master zero. */
++		i2c-bus@0 {
++			reg = <0>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++
++		i2c-bus@1 {
++			reg = <1>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			camera@10 {
++				compatible = "sony,imx179";
++				reg = <0x10>;
++				pinctrl-names = "default";
++				pinctrl-0 = <&mclk2_default>;
++				clocks = <&mmcc CAMSS_MCLK2_CLK>;
++				assigned-clocks = <&mmcc MCLK2_CLK_SRC>;
++				assigned-clock-rates = <24000000>;
++				reset-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
++				vdig-supply = <&pm8994_l25>;
++				vana-supply = <&pm8994_l29>;
++				vio-supply = <&pm8994_lvs1>;
++			};
++		};
++	};
++};
++
++&{/soc@0/cci@fda0c000/i2c-bus@1/camera@10} {
++	orientation = <0>;
++	rotation = <90>;
++
++	port {
++		front_out: endpoint {
++			remote-endpoint = <&phy2_in>;
++			clock-lanes = <1>;
++			data-lanes = <0 2>;
++			link-frequencies = /bits/ 64 <442000000>;
++		};
++	};
++};
++
++&soc {
++	camera {
++		compatible = "huawei,angler-camera";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		vfe_smmu: iommu@fda44000 {
++			compatible = "huawei,angler-vfe-iommu", "qcom,msm-iommu-v1";
++			reg = <0xfda44000 0x2000>;
++			#iommu-cells = <1>;
++			#address-cells = <1>;
++			#size-cells = <1>;
++			ranges = <0 0xfda4c000 0x3000>;
++			power-domains = <&mmcc VFE_GDSC>;
++			assigned-clocks = <&mmcc VFE0_CLK_SRC>;
++			assigned-clock-rates = <320000000>;
++			clocks = <&rpmcc RPM_SMD_MMSSNOC_AHB_CLK>,
++				 <&mmcc MMSS_MMSSNOC_AXI_CLK>, <&mmcc MMSS_S0_AXI_CLK>,
++				 <&mmcc MMSS_MISC_AHB_CLK>, <&mmcc CAMSS_TOP_AHB_CLK>,
++				 <&mmcc CAMSS_AHB_CLK>, <&mmcc CAMSS_MICRO_AHB_CLK>,
++				 <&mmcc CAMSS_VFE_VFE_AHB_CLK>, <&mmcc CAMSS_VFE_VFE_AXI_CLK>,
++				 <&mmcc VFE0_CLK_SRC>, <&mmcc CAMSS_VFE_VFE0_CLK>,
++				 <&mmcc CAMSS_CSI_VFE0_CLK>;
++			clock-names = "rpm_ahb", "mmssnoc_axi", "s0_axi", "misc_ahb",
++				      "top_ahb", "camss_ahb", "micro_ahb", "iface",
++				      "bus", "vfe_src", "vfe0", "csi_vfe0";
++			qcom,iommu-secure-id = <19>;
++
++			iommu-ctx@0 {
++				compatible = "qcom,msm-iommu-v1-ns";
++				reg = <0 0x1000>;
++				interrupts = <GIC_SPI 65 IRQ_TYPE_LEVEL_HIGH>;
++			};
++		};
++
++		camss@fda0ac00 {
++			compatible = "huawei,angler-vfe46";
++			iommus = <&vfe_smmu 0>;
++			power-domains = <&mmcc VFE_GDSC>;
++			vdda-supply = <&cam_l2>;
++			assigned-clocks = <&mmcc CSI2_CLK_SRC>, <&mmcc CSI2PHYTIMER_CLK_SRC>,
++					  <&mmcc VFE0_CLK_SRC>;
++			assigned-clock-rates = <240000000>, <200000000>, <320000000>;
++			reg = <0xfda0ac00 0x200>,
++				<0xfda00030 0x4>,
++				<0xfda0b000 0x200>,
++				<0xfda00038 0x4>,
++				<0xfda0b400 0x200>,
++				<0xfda00040 0x4>,
++				<0xfda08000 0x400>,
++				<0xfda08400 0x400>,
++				<0xfda08800 0x400>,
++				<0xfda08c00 0x100>,
++				<0xfda0a000 0x500>,
++				<0xfda00020 0x10>,
++				<0xfda10000 0x1000>;
++			reg-names = "csiphy0",
++				"csiphy0_clk_mux",
++				"csiphy1",
++				"csiphy1_clk_mux",
++				"csiphy2",
++				"csiphy2_clk_mux",
++				"csid0",
++				"csid1",
++				"csid2",
++				"csid3",
++				"ispif",
++				"csi_clk_mux",
++				"vfe0";
++			interrupts = <GIC_SPI 78 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 79 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 80 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 51 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 52 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 53 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 54 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 55 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 57 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "csiphy0",
++				"csiphy1",
++				"csiphy2",
++				"csid0",
++				"csid1",
++				"csid2",
++				"csid3",
++				"ispif",
++				"vfe0";
++			clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
++				<&mmcc CAMSS_AHB_CLK>,
++				<&mmcc CAMSS_ISPIF_AHB_CLK>,
++				<&mmcc CAMSS_VFE_VFE0_CLK>,
++				<&mmcc CAMSS_CSI_VFE0_CLK>,
++				<&mmcc CAMSS_VFE_VFE_AHB_CLK>,
++				<&mmcc CAMSS_VFE_VFE_AXI_CLK>,
++				<&mmcc CAMSS_PHY0_CSI0PHYTIMER_CLK>,
++				<&mmcc CAMSS_PHY1_CSI1PHYTIMER_CLK>,
++				<&mmcc CAMSS_PHY2_CSI2PHYTIMER_CLK>,
++				<&mmcc CAMSS_CSI0_AHB_CLK>,
++				<&mmcc CAMSS_CSI0_CLK>,
++				<&mmcc CAMSS_CSI0PHY_CLK>,
++				<&mmcc CAMSS_CSI0PIX_CLK>,
++				<&mmcc CAMSS_CSI0RDI_CLK>,
++				<&mmcc CAMSS_CSI1_AHB_CLK>,
++				<&mmcc CAMSS_CSI1_CLK>,
++				<&mmcc CAMSS_CSI1PHY_CLK>,
++				<&mmcc CAMSS_CSI1PIX_CLK>,
++				<&mmcc CAMSS_CSI1RDI_CLK>,
++				<&mmcc CAMSS_CSI2_AHB_CLK>,
++				<&mmcc CAMSS_CSI2_CLK>,
++				<&mmcc CAMSS_CSI2PHY_CLK>,
++				<&mmcc CAMSS_CSI2PIX_CLK>,
++				<&mmcc CAMSS_CSI2RDI_CLK>,
++				<&mmcc CAMSS_CSI3_AHB_CLK>,
++				<&mmcc CAMSS_CSI3_CLK>,
++				<&mmcc CAMSS_CSI3PHY_CLK>,
++				<&mmcc CAMSS_CSI3PIX_CLK>,
++				<&mmcc CAMSS_CSI3RDI_CLK>;
++			clock-names = "top_ahb",
++				"ahb",
++				"ispif_ahb",
++				"vfe0",
++				"csi_vfe0",
++				"vfe_ahb",
++				"vfe_axi",
++				"csiphy0_timer",
++				"csiphy1_timer",
++				"csiphy2_timer",
++				"csi0_ahb",
++				"csi0",
++				"csi0_phy",
++				"csi0_pix",
++				"csi0_rdi",
++				"csi1_ahb",
++				"csi1",
++				"csi1_phy",
++				"csi1_pix",
++				"csi1_rdi",
++				"csi2_ahb",
++				"csi2",
++				"csi2_phy",
++				"csi2_pix",
++				"csi2_rdi",
++				"csi3_ahb",
++				"csi3",
++				"csi3_phy",
++				"csi3_pix",
++				"csi3_rdi";
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@2 {
++					reg = <2>;
++					phy2_in: endpoint {
++						remote-endpoint = <&front_out>;
++						clock-lanes = <1>;
++						data-lanes = <0 2>;
++					};
++				};
++			};
++		};
++	};
++};

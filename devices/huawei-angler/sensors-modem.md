@@ -53,7 +53,7 @@ WD=127 SHELLWAIT=200 ./dev-boot.sh out/sensors2/gpu-ui-test.img
 
 * After OpenRC starts, check watchdog, wlan0, hci0, RTC, RGB, vibrator,
   1555.200 MHz, GPU ready and FemtoVG. See [GPU checks](gpu/UI.md) and
-  [camera ID](camera-stage1.md).
+  [front camera](camera.md).
 * Require `NanoHub PASS crc=ok`, four devices and three sample lines.
   Expect 25/25/5/5 Hz, accel scale 0.004790039 and gyro scale 0.000001000.
   With the phone face up expect positive Z and a vector magnitude near

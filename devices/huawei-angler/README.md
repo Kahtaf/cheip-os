@@ -19,7 +19,7 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 
 [Adreno 430](gpu/README.md) passed two DRM submissions and GPU memory readback. The [default VN2 image](gpu/UI.md) passed both FD430 pixel tests. On the writable rootfs the shell used FemtoVG without a restart. The tester reported smoother interaction and successful browsing. No frame rate was measured in that trial.
 
-The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth controller with ROM LE discovery. [Front camera identification](camera-stage1.md) is a manual test. The three matching modules are built in the camera subdirectory of the output.
+The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth controller with ROM LE discovery. The [front camera](camera.md) uses a modular IMX179 and CAMSS stack in the VN2 profile.
 
 [Speaker playback](audio.md) on VN2 was verified by hardware pointer, not by ear. The default image includes the ALSA route and volume control.
 
@@ -27,7 +27,7 @@ Brightness and screen off use DCS commands to the panel (`kernel/0070`).
 210 commands, 200 of them during a drag, completed without a link error at a
 steady 60 Hz refresh. The visible effect still needs a person to confirm.
 
-Missing: headphones, microphone, modem, camera streaming,
+Missing: headphones, microphone, modem, rear camera,
 suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
 estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 

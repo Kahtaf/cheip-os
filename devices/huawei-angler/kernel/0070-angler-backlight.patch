@@ -349,10 +349,12 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
  	depends on FB_ATMEL
 --- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
-@@ -6,6 +6,13 @@
- };
- 
- / {
+@@ -1,6 +1,16 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "msm8994-huawei-angler-rev-101.dts"
+ #include "angler-nanohub.dtsi"
++
++/ {
 +	backlight@fd902000 {
 +		compatible = "huawei,angler-lk-backlight";
 +		reg = <0 0xfd902000 0 0x400>,
@@ -360,6 +362,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +		      <0 0xfd9a0000 0 0x200>;
 +	};
 +
- 	/* No compatible on this container, so of_platform_populate skips it. */
- 	angler-diagnostics {
- 		angler-camera-rails {
++};
+ 
+ &rpm_requests {
+ 	regulators-0 {

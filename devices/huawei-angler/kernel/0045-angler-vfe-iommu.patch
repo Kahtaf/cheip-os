@@ -1,0 +1,520 @@
+From: Cheip OS angler port
+Subject: [PATCH] iommu: share the Angler PTBL and restore VFE0 on resume
+
+On nonsecure firmware HLOS owns VFE0. Query SEC_CAMERA before global
+register access. RESTORE_SEC_CFG for device 19 resets this board.
+Use ARM_V7S for CB0 and route only stream IDs 0 and 1.
+
+--- /dev/null
++++ b/include/linux/qcom-angler-camera.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _QCOM_ANGLER_CAMERA_H
++#define _QCOM_ANGLER_CAMERA_H
++#include <linux/types.h>
++
++int qcom_angler_camera_version(u32 *version);
++#endif
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -927,6 +927,36 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_restore_sec_cfg_available);
+ 
++#include <linux/qcom-angler-camera.h>
++/* Angler's 3.10 is_vfe_secure() checks INFO/GET_FEAT_VERSION(SEC_CAMERA).
++ * Don't infer ownership from a failed firmware call.
++ */
++int qcom_angler_camera_version(u32 *version)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_INFO,
++		.cmd = 3,
++		.arginfo = QCOM_SCM_ARGS(1),
++		.args[0] = 0xd,
++		.owner = ARM_SMCCC_OWNER_SIP,
++	};
++	struct qcom_scm_res res = {};
++	int ret;
++
++	if (!qcom_scm_is_available())
++		return -ENODEV;
++	if (!__qcom_scm_is_call_available(__scm->dev, desc.svc, desc.cmd))
++		return -EOPNOTSUPP;
++	ret = qcom_scm_call(__scm->dev, &desc, &res);
++	if (ret)
++		return ret;
++	if ((s32)res.result[0] < 0)
++		return -EIO;
++	*version = res.result[0];
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_angler_camera_version);
++
+ int qcom_scm_restore_sec_cfg(u32 device_id, u32 spare)
+ {
+ 	struct qcom_scm_desc desc = {
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -27,6 +27,7 @@
+ #include <linux/pm.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/qcom-angler-camera.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
+@@ -50,6 +51,11 @@
+ 	struct clk_bulk_data clks[CLK_NUM];
+ 	void __iomem		*local_base;
+ 	bool			 gpu_v1;
++	bool			 vfe_managed;
++	bool			 routed;
++	bool			 vfe_clocked;
++	struct clk_bulk_data	*vfe_clks;
++	int			 num_vfe_clks;
+ 	u32			 sec_id;
+ 	u8			 max_asid;
+ 	struct qcom_iommu_ctx	*ctxs[];   /* indexed by asid */
+@@ -118,6 +124,9 @@
+ 	struct iommu_fwspec *fwspec = qcom_domain->fwspec;
+ 	unsigned i;
+ 
++	if (qcom_domain->iommu->vfe_managed && !qcom_domain->iommu->vfe_clocked)
++		return;
++
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 		unsigned int val, ret;
+@@ -137,6 +146,9 @@
+ 	struct iommu_fwspec *fwspec = qcom_domain->fwspec;
+ 	unsigned i;
+ 
++	if (qcom_domain->iommu->vfe_managed && !qcom_domain->iommu->vfe_clocked)
++		return;
++
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 		iommu_writel(ctx, ARM_SMMU_CB_S1_TLBIASID, ctx->asid);
+@@ -151,6 +163,9 @@
+ 	struct qcom_iommu_domain *qcom_domain = cookie;
+ 	struct iommu_fwspec *fwspec = qcom_domain->fwspec;
+ 	unsigned i, reg;
++
++	if (qcom_domain->iommu->vfe_managed && !qcom_domain->iommu->vfe_clocked)
++		return;
+ 
+ 	reg = leaf ? ARM_SMMU_CB_S1_TLBIVAL : ARM_SMMU_CB_S1_TLBIVA;
+ 
+@@ -214,28 +229,31 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-/* GPU SMMU v1 uses short descriptors. Only the two nonsecure
+- * context pages are accessible. Firmware owns global stream routing.
+- */
+-static int msm8994_gpu_attach(struct qcom_iommu_domain *d,
+-			      const struct io_pgtable_cfg *cfg)
++/* Only the dedicated Angler VFE and GPU use short descriptors. */
++static bool msm8994_short_desc(const struct qcom_iommu_dev *iommu)
++{
++	return iommu->gpu_v1 || iommu->vfe_managed;
++}
++
++static __always_inline int msm8994_v1_attach(struct qcom_iommu_domain *d,
++			      const struct io_pgtable_cfg *cfg, int banks)
+ {
+ 	struct iommu_fwspec *fw = d->fwspec;
+ 	u32 ctl = ARM_SMMU_SCTLR_S1_ASIDPNE | ARM_SMMU_SCTLR_CFRE |
+ 		  ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_TRE;
+ 	int i;
+ 
+-	if (fw->num_ids != 2 || fw->ids[0] != 0 || fw->ids[1] != 1 ||
++	if (fw->num_ids != banks || fw->ids[0] != 0 || (banks == 2 && fw->ids[1] != 1) ||
+ 	    cfg->arm_v7s_cfg.tcr || !(cfg->arm_v7s_cfg.ttbr & 0xffffc000))
+ 		return -EINVAL;
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		if (ctx->secured_ctx || iommu_readl(ctx, ARM_SMMU_CB_FSR) ||
+ 		    (!ctx->domain && iommu_readl(ctx, ARM_SMMU_CB_SCTLR)))
+ 			return -EBUSY;
+ 	}
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
+@@ -247,7 +265,7 @@
+ 		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, ctl);
+ 	}
+ 	qcom_iommu_tlb_inv_context(d);
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		ctx->domain = &d->domain;
+@@ -257,10 +275,11 @@
+ 		    iommu_readl(ctx, ARM_SMMU_CB_FSR))
+ 			goto disable;
+ 	}
+-	dev_info(d->iommu->dev, "ARM_V7S CB0 and CB1 enabled\n");
++	if (banks == 2)
++		dev_info(d->iommu->dev, "ARM_V7S CB0 and CB1 enabled\n");
+ 	return 0;
+ disable:
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		writel(0, ctx->base + ARM_SMMU_CB_SCTLR);
+@@ -268,6 +287,24 @@
+ 	}
+ 	qcom_iommu_tlb_inv_context(d);
+ 	return -EIO;
++}
++
++static noinline int msm8994_gpu_attach(struct qcom_iommu_domain *d,
++				      const struct io_pgtable_cfg *cfg)
++{
++	return msm8994_v1_attach(d, cfg, 2);
++}
++
++static noinline int msm8994_vfe_attach(struct qcom_iommu_domain *d,
++				      const struct io_pgtable_cfg *cfg)
++{
++	return msm8994_v1_attach(d, cfg, 1);
++}
++
++static int msm8994_short_attach(struct qcom_iommu_domain *d,
++				const struct io_pgtable_cfg *cfg)
++{
++	return d->iommu->gpu_v1 ? msm8994_gpu_attach(d, cfg) : msm8994_vfe_attach(d, cfg);
+ }
+ 
+ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+@@ -283,8 +320,8 @@
+ 
+ 	mutex_lock(&qcom_domain->init_mutex);
+ 	if (qcom_domain->iommu) {
+-		if (qcom_domain->iommu == qcom_iommu && qcom_iommu->gpu_v1)
+-			ret = msm8994_gpu_attach(qcom_domain,
++		if (qcom_domain->iommu == qcom_iommu && msm8994_short_desc(qcom_iommu))
++			ret = msm8994_short_attach(qcom_domain,
+ 					       &io_pgtable_ops_to_pgtable(qcom_domain->pgtbl_ops)->cfg);
+ 		goto out_unlock;
+ 	}
+@@ -300,12 +337,13 @@
+ 	qcom_domain->iommu = qcom_iommu;
+ 	qcom_domain->fwspec = fwspec;
+ 
+-	if (qcom_iommu->gpu_v1) {
++	if (msm8994_short_desc(qcom_iommu)) {
++		pgtbl_cfg.coherent_walk = false;
+ 		pgtbl_cfg.quirks = IO_PGTABLE_QUIRK_ARM_NS;
+ 		pgtbl_cfg.oas = 32;
+ 		pgtbl_cfg.pgsize_bitmap = SZ_4K;
+ 	}
+-	pgtbl_ops = alloc_io_pgtable_ops(qcom_iommu->gpu_v1 ? ARM_V7S : ARM_32_LPAE_S1,
++	pgtbl_ops = alloc_io_pgtable_ops(msm8994_short_desc(qcom_iommu) ? ARM_V7S : ARM_32_LPAE_S1,
+ 					 &pgtbl_cfg, qcom_domain);
+ 	if (!pgtbl_ops) {
+ 		dev_err(qcom_iommu->dev, "failed to allocate pagetable ops\n");
+@@ -318,8 +356,8 @@
+ 	domain->geometry.aperture_end = (1ULL << pgtbl_cfg.ias) - 1;
+ 	domain->geometry.force_aperture = true;
+ 
+-	if (qcom_iommu->gpu_v1) {
+-		ret = msm8994_gpu_attach(qcom_domain, &pgtbl_cfg);
++	if (msm8994_short_desc(qcom_iommu)) {
++		ret = msm8994_short_attach(qcom_domain, &pgtbl_cfg);
+ 		if (ret) {
+ 			free_io_pgtable_ops(pgtbl_ops);
+ 			goto out_clear_iommu;
+@@ -330,7 +368,7 @@
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 
+-		if (!ctx->secure_init) {
++		if (!ctx->secure_init && !qcom_iommu->vfe_managed) {
+ 			ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, ctx->asid);
+ 			if (ret) {
+ 				dev_err(qcom_iommu->dev, "secure init failed: %d\n", ret);
+@@ -481,7 +519,8 @@
+ 	if (WARN_ON(!qcom_domain->iommu))
+ 		return -EINVAL;
+ 
+-	pm_runtime_get_sync(qcom_iommu->dev);
++	if (pm_runtime_resume_and_get(qcom_iommu->dev) < 0)
++		return -EIO;
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 
+@@ -674,15 +713,20 @@
+ 	struct qcom_iommu_domain *d = to_qcom_iommu_domain(domain);
+ 	int i;
+ 
+-	if (!d->iommu || !d->iommu->gpu_v1)
++	if (!d->iommu || !msm8994_short_desc(d->iommu))
+ 		return 0;
+-	/* v1 can cache negative lookups. Drop local translations on both
+-	 * contexts after installing GEM pages. The domain stays powered.
++	/* Resume invalidates all translations if the camera was idle. */
++	if (d->iommu->vfe_managed && pm_runtime_get_if_active(d->iommu->dev) <= 0)
++		return 0;
++	/* v1 can cache negative lookups. Drop local translations on active
++	 * contexts after installing new pages. The domain stays powered.
+ 	 */
+ 	wmb();
+-	for (i = 0; i < 2; i++)
++	for (i = 0; i < (d->iommu->gpu_v1 ? 2 : 1); i++)
+ 		iommu_writel(to_ctx(d, i), 0x618 /* CB_TLBIALL */, 0);
+ 	qcom_iommu_tlb_sync(d);
++	if (d->iommu->vfe_managed)
++		pm_runtime_put(d->iommu->dev);
+ 	return 0;
+ }
+ 
+@@ -706,16 +750,19 @@
+ 	}
+ };
+ 
+-static int qcom_iommu_sec_ptbl_init(struct device *dev, bool gpu_v1)
++static int __qcom_iommu_sec_ptbl_init(struct device *dev, bool checked)
+ {
+ 	size_t psize = 0;
+ 	unsigned int spare = 0;
+ 	void *cpu_addr;
+ 	dma_addr_t paddr;
+ 	unsigned long attrs;
+-	static bool allocated = false;
++	static bool allocated;
++	static int init_error;
+ 	int ret;
+ 
++	if (init_error)
++		return init_error;
+ 	if (allocated)
+ 		return 0;
+ 
+@@ -728,7 +775,7 @@
+ 
+ 	dev_info(dev, "iommu sec: pgtable size: %zu\n", psize);
+ 
+-	if (gpu_v1 && (psize != 151552 || dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32))))
++	if (checked && (psize != 151552 || dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32))))
+ 		return -EINVAL;
+ 	attrs = DMA_ATTR_NO_KERNEL_MAPPING;
+ 
+@@ -739,11 +786,12 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	if (gpu_v1) {
++	if (checked) {
+ 		/* Retain the allocation through reset even on an ambiguous
+ 		 * firmware response. There is no release service.
+ 		 */
+ 		ret = qcom_scm_iommu_secure_ptbl_init_checked(paddr, psize, spare);
++		init_error = ret;
+ 		if (ret)
+ 			return ret;
+ 	} else {
+@@ -761,6 +809,20 @@
+ 	dma_free_attrs(dev, psize, cpu_addr, paddr, attrs);
+ 	return ret;
+ }
++
++
++// Firmware has a single table. Serialize GPU, VFE and secure context probes.
++static int qcom_iommu_sec_ptbl_init(struct device *dev, bool checked)
++{
++	static DEFINE_MUTEX(ptbl_lock);
++	int ret;
++
++	mutex_lock(&ptbl_lock);
++	ret = __qcom_iommu_sec_ptbl_init(dev, checked);
++	mutex_unlock(&ptbl_lock);
++	return ret;
++}
++
+ 
+ static int get_asid(const struct device_node *np)
+ {
+@@ -814,8 +876,9 @@
+ 	/* clear IRQs before registering fault handler, just in case the
+ 	 * boot-loader left us a surprise:
+ 	 */
+-	if (!ctx->secured_ctx && !qcom_iommu->gpu_v1)
++	if (!ctx->secured_ctx && !msm8994_short_desc(qcom_iommu)) {
+ 		iommu_writel(ctx, ARM_SMMU_CB_FSR, iommu_readl(ctx, ARM_SMMU_CB_FSR));
++	}
+ 
+ 	ret = devm_request_irq(dev, irq,
+ 			       qcom_iommu_fault,
+@@ -941,6 +1004,21 @@
+ 				 &qcom_iommu->sec_id)) {
+ 		dev_err(dev, "missing qcom,iommu-secure-id property\n");
+ 		return -ENODEV;
++	}
++
++	if (of_device_is_compatible(dev->of_node, "huawei,angler-vfe-iommu")) {
++		if (!dev->pm_domain || !qcom_scm_is_available())
++			return -EPROBE_DEFER;
++		if (!res || resource_size(res) != SZ_8K || qcom_iommu->sec_id != 19 ||
++		    max_asid || qcom_iommu_has_secure_context(qcom_iommu))
++			return -EINVAL;
++		ret = devm_clk_bulk_get_all(dev, &qcom_iommu->vfe_clks);
++		if (ret < 0)
++			return ret;
++		if (ret != 12)
++			return -EINVAL;
++		qcom_iommu->num_vfe_clks = ret;
++		qcom_iommu->vfe_managed = true;
+ 	}
+ 
+ 	if (qcom_iommu->gpu_v1 && (qcom_iommu->sec_id != 18 || max_asid != 1 ||
+@@ -987,7 +1065,7 @@
+ 		goto err_pm_disable;
+ 	}
+ 
+-	if (qcom_iommu->local_base) {
++	if (qcom_iommu->local_base && !qcom_iommu->vfe_managed) {
+ 		pm_runtime_get_sync(dev);
+ 		writel_relaxed(0xffffffff, qcom_iommu->local_base + SMMU_INTR_SEL_NS);
+ 		pm_runtime_put_sync(dev);
+@@ -1010,16 +1088,119 @@
+ 	iommu_device_unregister(&qcom_iommu->iommu);
+ }
+ 
++static int vfe_route(struct qcom_iommu_dev *iommu)
++{
++	void __iomem *gr = iommu->local_base;
++	u32 id0, id1, cr, status, cbar, i, count;
++	int ret;
++
++	if (!gr)
++		return -ENOMEM;
++	id0 = readl(gr + ARM_SMMU_GR0_ID0);
++	id1 = readl(gr + ARM_SMMU_GR0_ID1);
++	count = id0 & ARM_SMMU_ID0_NUMSMRG;
++	if (!(id0 & ARM_SMMU_ID0_S1TS) || !(id0 & ARM_SMMU_ID0_SMS) ||
++	    count < 2 || count > 128 || (id1 & ARM_SMMU_ID1_PAGESIZE) ||
++	    !(id1 & ARM_SMMU_ID1_NUMCB) || (id1 & ARM_SMMU_ID1_NUMS2CB))
++		return -ENODEV;
++	for (i = 0; i < count; i++)
++		if ((readl(gr + ARM_SMMU_GR0_SMR(i)) & ARM_SMMU_SMR_VALID) &&
++		    (!iommu->routed || i > 1 ||
++		     readl(gr + ARM_SMMU_GR0_SMR(i)) != (ARM_SMMU_SMR_VALID | i)))
++			return -EBUSY;
++
++	writel(0, gr + ARM_SMMU_GR0_TLBIALLNSNH);
++	writel(0, gr + ARM_SMMU_GR0_sTLBGSYNC);
++	ret = readl_poll_timeout(gr + ARM_SMMU_GR0_sTLBGSTATUS, status,
++				 !(status & ARM_SMMU_sTLBGSTATUS_GSACTIVE), 1, 100000);
++	if (ret)
++		return ret;
++
++	/* Stock CB0 uses IRQ index 1, stage 1, MEMATTR 0xa, inner
++	 * shareable, HLOS VMID 3. Fault all unmatched streams.
++	 */
++	cbar = (1U << 24) | (1U << 16) | (0xa << 12) | (2 << 8) | 3;
++	writel(cbar, gr + SZ_4K + ARM_SMMU_GR1_CBAR(0));
++	if (readl(gr + SZ_4K + ARM_SMMU_GR1_CBAR(0)) != cbar)
++		return -EIO;
++	cr = readl(gr + ARM_SMMU_GR0_sCR0);
++	cr |= ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_GCFGFRE | ARM_SMMU_sCR0_GFRE;
++	cr &= ~ARM_SMMU_sCR0_CLIENTPD;
++	writel(cr, gr + ARM_SMMU_GR0_sCR0);
++	if ((readl(gr + ARM_SMMU_GR0_sCR0) &
++	     (ARM_SMMU_sCR0_USFCFG | ARM_SMMU_sCR0_CLIENTPD)) != ARM_SMMU_sCR0_USFCFG)
++		return -EIO;
++	for (i = 0; i < 2; i++) {
++		/* S2CR type translate, force nonsecure, memory attr 0xa, CB0. */
++		u32 route = (3 << 18) | (0xa << 12);
++
++		writel(route, gr + ARM_SMMU_GR0_S2CR(i));
++		if (readl(gr + ARM_SMMU_GR0_S2CR(i)) != route)
++			return -EIO;
++		writel(ARM_SMMU_SMR_VALID | i, gr + ARM_SMMU_GR0_SMR(i));
++		if (readl(gr + ARM_SMMU_GR0_SMR(i)) != (ARM_SMMU_SMR_VALID | i))
++			return -EIO;
++	}
++	iommu->routed = true;
++	return 0;
++}
++
++/* Only the nonsecure camera firmware permits HLOS to program GR0/1.
++ * Never issue RESTORE_SEC_CFG for VFE on this firmware. The GDSC loses
++ * context independently of the lifetime of the DMA page table.
++ */
++static int angler_vfe_resume(struct qcom_iommu_dev *iommu)
++{
++	struct qcom_iommu_ctx *ctx = iommu->ctxs[0];
++	struct qcom_iommu_domain *d;
++	u32 version;
++	int ret;
++
++	ret = clk_bulk_prepare_enable(iommu->num_vfe_clks, iommu->vfe_clks);
++	if (ret)
++		return ret;
++
++	if (!iommu->routed) {
++		ret = qcom_iommu_sec_ptbl_init(iommu->dev, true);
++		if (ret)
++			goto disable;
++		ret = qcom_angler_camera_version(&version);
++		if (ret)
++			goto disable;
++		if (version >= BIT(22)) {
++			ret = -EACCES;
++			goto disable;
++		}
++	}
++	iommu->vfe_clocked = true;
++	ret = vfe_route(iommu);
++	if (ret)
++		goto disable;
++	if (!ctx || !ctx->domain)
++		return 0;
++	d = to_qcom_iommu_domain(ctx->domain);
++	ret = msm8994_vfe_attach(d, &io_pgtable_ops_to_pgtable(d->pgtbl_ops)->cfg);
++	if (!ret)
++		return 0;
++disable:
++	iommu->vfe_clocked = false;
++	clk_bulk_disable_unprepare(iommu->num_vfe_clks, iommu->vfe_clks);
++	return dev_err_probe(iommu->dev, ret, "VFE SMMU resume failed\n");
++}
++
+ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ {
+ 	struct qcom_iommu_dev *qcom_iommu = dev_get_drvdata(dev);
+ 	int ret;
++
++	if (qcom_iommu->vfe_managed)
++		return angler_vfe_resume(qcom_iommu);
+ 
+ 	ret = clk_bulk_prepare_enable(CLK_NUM, qcom_iommu->clks);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (dev->pm_domain && !qcom_iommu->gpu_v1)
++	if (dev->pm_domain && !qcom_iommu->gpu_v1 && !qcom_iommu->vfe_managed)
+ 		return qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
+ 
+ 	return ret;
+@@ -1029,7 +1210,11 @@
+ {
+ 	struct qcom_iommu_dev *qcom_iommu = dev_get_drvdata(dev);
+ 
+-	clk_bulk_disable_unprepare(CLK_NUM, qcom_iommu->clks);
++	if (qcom_iommu->vfe_managed) {
++		qcom_iommu->vfe_clocked = false;
++		clk_bulk_disable_unprepare(qcom_iommu->num_vfe_clks, qcom_iommu->vfe_clks);
++	} else
++		clk_bulk_disable_unprepare(CLK_NUM, qcom_iommu->clks);
+ 
+ 	return 0;
+ }

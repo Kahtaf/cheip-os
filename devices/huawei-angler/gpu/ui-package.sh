@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build both VN2 Cheip images from the same kernel and GPU modules.
 set -eu
+GPU_UI=1
 D=$(cd "$(dirname "$0")/.." && pwd)
 : "${OUT:?}" "${W:?}" "${CMDLINE:?}"
 R=$W/ui-initramfs
@@ -18,20 +19,17 @@ sed 's/"msm8994-huawei-angler-rev-101.dts"/"msm8994-huawei-angler-camera.dts"/' 
 	"$dt/msm8994-huawei-angler-gpu.dts" >"$dt/msm8994-huawei-angler-ui.dts"
 sh "$D/gpu/stage.sh" "$R/ui" msm8994-huawei-angler-ui
 dtb=$OUT/angler-gpu-8023.dtb
-test "$(fdtget "$dtb" /soc@0/cci@fda0c000/i2c-bus@1/camera@10 compatible)" = huawei,angler-front-probe
+test "$(fdtget "$dtb" /soc@0/cci@fda0c000/i2c-bus@1/camera@10 compatible)" = sony,imx179
 for compatible in huawei,angler-haptics brcm,bcm4358-bt huawei,angler-nanohub; do
 	dtc -q -I dtb -O dts "$dtb" | grep -Fq "$compatible"
 done
 MK='make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld'
 $MK -s modules_prepare
 cp vmlinux.symvers Module.symvers
-build_camera_modules
+build_camera_modules "$R/ui/camera"
+install -m755 "$D/files/angler-camera.sh" "$R/ui/camera/"
 sh "$D/files/angler-sensors-package.sh" "$R/ui"
 sh "$D/files/angler-speaker-package.sh" "$R/ui/audio"
-mkdir "$R/ui/camera"
-for module in i2c-qcom-cci angler-rails angler-front; do
-	cp "$OUT/camera/$module.ko" "$R/ui/camera/"
-done
 rm -rf "$W/mx"
 cp -r "$D/cpuclk/mx" "$W/mx"
 $MK -s M="$W/mx" modules
@@ -54,6 +52,9 @@ for script in ui-start ui-probe ui-status; do
 	install -m755 "$D/gpu/$script" "$R/ui/$script"
 	"$R/bin/busybox" sh -n "$R/ui/$script"
 done
+# Start outside PID 1 and wait for OpenRC udev before targeted coldplug.
+sed -i '2i sh /angler-gpu/camera/angler-camera.sh </dev/null >/angler-gpu/camera/trigger.log 2>\&1 \&' "$R/ui/ui-start"
+"$R/bin/busybox" sh -n "$R/ui/ui-start"
 "$R/bin/busybox" sh -n "$R/init"
 for name in boot gpu-ui-test; do
 	[ "$name" != gpu-ui-test ] || touch "$R/ui/overlay"
