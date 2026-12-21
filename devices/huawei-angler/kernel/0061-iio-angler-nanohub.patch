@@ -1,0 +1,681 @@
+From: Cheip OS angler port
+Subject: [PATCH] iio: expose Angler NanoHub motion and optical sensors
+
+--- a/drivers/iio/common/Kconfig
++++ b/drivers/iio/common/Kconfig
+@@ -10,3 +10,10 @@
+ source "drivers/iio/common/scmi_sensors/Kconfig"
+ source "drivers/iio/common/ssp_sensors/Kconfig"
+ source "drivers/iio/common/st_sensors/Kconfig"
++
++config ANGLER_NANOHUB
++	tristate "Huawei Angler SPI NanoHub"
++	depends on SPI && GPIOLIB && REGULATOR
++	help
++	  Read motion, ambient light and proximity events from the Nexus 6P
++	  sensor hub using the firmware already on the microcontroller.
+--- a/drivers/iio/common/Makefile
++++ b/drivers/iio/common/Makefile
+@@ -10,2 +10,3 @@
+ # When adding new entries keep the list in alphabetical order
++obj-$(CONFIG_ANGLER_NANOHUB) += angler-nanohub.o
+ obj-y += cros_ec_sensors/
+--- /dev/null
++++ b/drivers/iio/common/angler-nanohub.c
+@@ -0,0 +1,656 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Angler VN2, NanoHub IIO direct mode sensors.
++ * Wire format and timings from downstream drivers/staging/nanohub.
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/iio/iio.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#define HUB_VERSION	0x1000
++#define HUB_READ	0x1090
++#define HUB_WRITE	0x1091
++#define HUB_HEADER	10
++#define HUB_OVERHEAD	(HUB_HEADER + 4)
++#define HUB_MAX		(HUB_OVERHEAD + 255)
++#define HUB_FIRST	(HUB_MAX + 544)
++#define HUB_NEXT	512
++
++/* The MCU feeds little-endian words to the MSB-first STM32 CRC unit.
++ * Only the CRC calculation pads the final word with zeros.
++ */
++static u32 hub_crc(const u8 *buf, unsigned int n)
++{
++	u32 crc = ~0U;
++	unsigned int i, bit;
++
++	for (i = 0; i < n; i++) {
++		crc ^= (u32)buf[i] << (8 * (i % 4));
++		if (i % 4 == 3 || i + 1 == n)
++			for (bit = 0; bit < 32; bit++)
++				crc = (crc << 1) ^ ((crc >> 31) * 0x04c11db7);
++	}
++	return crc;
++}
++
++enum sensor_id { ACCEL, GYRO, LIGHT, PROX, NUM_SENSORS };
++
++struct hub_sensor {
++	struct hub *hub;
++	enum sensor_id id;
++	unsigned long expires, updated, hold_until;
++	int latest[3], snapshot[3];
++	u32 reads, batches;
++	pid_t reader;
++	bool valid, requested;
++};
++
++struct hub {
++	struct spi_device *spi;
++	struct gpio_desc *select, *wake, *ready, *reset;
++	struct iio_mount_matrix matrix;
++	struct task_struct *thread;
++	/* Protect demand and cache. Only the worker does runtime SPI I/O. */
++	struct mutex lock;
++	wait_queue_head_t poll, data;
++	struct hub_sensor sensors[NUM_SENSORS];
++	unsigned int active;
++	bool kick, stopping;
++	u32 errors, polls;
++	u32 seq;
++	u8 tx[HUB_FIRST];
++	u8 rx[HUB_MAX + HUB_FIRST];
++	u8 reply[255];
++};
++
++/* The fast handler replies directly. Older firmware sends an ACK first. */
++static int hub_parse(struct hub *hub, u32 cmd, size_t *used, bool *ack)
++{
++	u8 *p = hub->rx;
++	size_t left = *used;
++
++	while (left) {
++		size_t len;
++		u32 reason;
++
++		if (*p == 0xff) {
++			p++;
++			left--;
++			continue;
++		}
++		if (*p != 0x31)
++			return -EPROTO;
++		if (left < HUB_HEADER)
++			break;
++		len = HUB_OVERHEAD + p[9];
++		if (left < len)
++			break;
++		if (hub_crc(p, len - 4) != get_unaligned_le32(p + len - 4))
++			return -EBADMSG;
++		if (get_unaligned_le32(p + 1) != hub->seq)
++			return -EILSEQ;
++		reason = get_unaligned_le32(p + 5);
++		if (!*ack && reason == 0) {
++			*ack = true;
++		} else if (reason == cmd) {
++			memcpy(hub->reply, p + HUB_HEADER, p[9]);
++			return p[9];
++		} else {
++			dev_warn_ratelimited(&hub->spi->dev, "NanoHub unexpected reason=%x len=%u\n",
++				 reason, p[9]);
++			return -EPROTO;
++		}
++		p += len;
++		left -= len;
++	}
++	memmove(hub->rx, p, left);
++	*used = left;
++	return -EAGAIN;
++}
++
++static int hub_query(struct hub *hub, u32 cmd, const u8 *data, u8 len)
++{
++	struct spi_device *spi = hub->spi;
++	u8 *tx = hub->tx, *rx = hub->rx;
++	size_t used = 0;
++	bool ack = false;
++	int i, ret;
++
++	memset(tx, 0xff, HUB_FIRST);
++	tx[0] = 0x31;
++	put_unaligned_le32(++hub->seq, tx + 1);
++	put_unaligned_le32(cmd, tx + 5);
++	tx[9] = len;
++	if (len)
++		memcpy(tx + HUB_HEADER, data, len);
++	put_unaligned_le32(hub_crc(tx, HUB_HEADER + len), tx + HUB_HEADER + len);
++
++	gpiod_set_value_cansleep(hub->wake, 1);
++	for (i = 0; i < 250; i++) {
++		ret = gpiod_get_value_cansleep(hub->ready);
++		if (ret)
++			break;
++		usleep_range(1000, 1500);
++	}
++	if (ret <= 0) {
++		gpiod_set_value_cansleep(hub->wake, 0);
++		dev_warn_ratelimited(&spi->dev, "NanoHub IRQ1 not ready\n");
++		return ret ?: -ETIMEDOUT;
++	}
++	spi_bus_lock(spi->controller);
++	udelay(40);
++	gpiod_set_value_cansleep(hub->select, 1);
++	udelay(30);
++	for (i = 0; i < 64; i++) {
++		struct spi_transfer xfer = {
++			.tx_buf = tx,
++			.rx_buf = rx + used,
++			.len = i ? HUB_NEXT : HUB_FIRST,
++		};
++		struct spi_message msg;
++
++		spi_message_init_with_transfers(&msg, &xfer, 1);
++		ret = spi_sync_locked(spi, &msg);
++		if (ret)
++			break;
++		used += xfer.len;
++		if (!i) {
++			/* The hub first consumes a full maximum-sized slot. */
++			memmove(rx, rx + HUB_MAX, used - HUB_MAX);
++			used -= HUB_MAX;
++			memset(tx, 0xff, HUB_FIRST);
++		}
++		ret = hub_parse(hub, cmd, &used, &ack);
++		if (ret != -EAGAIN)
++			break;
++		usleep_range(500, 1000);
++	}
++	gpiod_set_value_cansleep(hub->select, 0);
++	spi_bus_unlock(spi->controller);
++	gpiod_set_value_cansleep(hub->wake, 0);
++	usleep_range(500, 1000);
++	if (ret < 0)
++		dev_warn_ratelimited(&spi->dev, "NanoHub exchange failed rc=%d ack=%d partial=%zu\n",
++			 ret, ack, used);
++	return ret == -EAGAIN ? -ETIMEDOUT : ret;
++}
++
++static void hub_reset(struct hub *hub)
++{
++	gpiod_set_value_cansleep(hub->reset, 1);
++	usleep_range(30, 50);
++	gpiod_set_value_cansleep(hub->reset, 0);
++	msleep(800);
++}
++
++/* Packed Sensor HAL ConfigCmd. Zero latency, Q10 Hz, no calibration. */
++static int hub_enable(struct hub *hub, u8 type, bool enable)
++{
++	u8 cfg[20] = {};
++	int ret;
++
++	put_unaligned_le32(0x300, cfg);
++	put_unaligned_le32((type < 12 ? 25 : 5) * 1024, cfg + 12);
++	cfg[16] = type;
++	cfg[17] = enable;
++	ret = hub_query(hub, HUB_WRITE, cfg, sizeof(cfg));
++	if (ret < 0)
++		return ret;
++	return ret == 1 && hub->reply[0] ? 0 : -EIO;
++}
++
++static const u8 types[] = { 1, 6, 12, 13 };
++static const char * const names[] = {
++	"angler-accel", "angler-gyro", "angler-light", "angler-proximity",
++};
++
++/* Decode IEEE binary32 to a rounded integer times scale. Avoid kernel FP.
++ * All consumers use scale <= 1000000 and return signed 32-bit values.
++ */
++static int hub_fixed(u32 bits, u32 scale, int *value)
++{
++	int exp = (bits >> 23) & 255;
++	int shift = 150 - exp;
++	u64 mag = (u64)((bits & 0x7fffff) | BIT(23)) * scale;
++
++	if (exp == 255 || shift < -7)
++		return -ERANGE;
++	if (shift > 45)
++		mag = 0;
++	else if (shift > 0)
++		mag = (mag + BIT_ULL(shift - 1)) >> shift;
++	else
++		mag <<= -shift;
++	if (mag > INT_MAX)
++		return -ERANGE;
++	*value = bits >> 31 ? -(int)mag : (int)mag;
++	return 0;
++}
++
++/* The HAL receives phone axes. Type 32 is signed 16-bit at 2048 LSB/g.
++ * Type 1 is m/s^2, type 6 rad/s, type 12 lux and type 13 centimetres.
++ */
++static int hub_decode(u32 type, const u8 *p, int *v)
++{
++	int i, ret;
++
++	for (i = 0; i < (type == 12 || type == 13 ? 1 : 3); i++) {
++		if (type == 32) {
++			v[i] = (s16)get_unaligned_le16(p + 2 * i);
++			continue;
++		}
++		ret = hub_fixed(get_unaligned_le32(p + 4 * i),
++				type == 12 || type == 13 ? 1000 : 1000000, &v[i]);
++		if (ret)
++			return ret;
++		if (type == 1)
++			v[i] = DIV_ROUND_CLOSEST((s64)v[i] * 2048, 9810000LL);
++		if ((type == 12 || type == 13) && v[i] < 0)
++			return -ERANGE;
++	}
++	return 0;
++}
++
++/* Sensor HAL nAxisEvent. FirstSample overlays the first delta time.
++ * No length on unknown events, so never guess where the next one starts.
++ * Caller holds lock. Ignore reports left in the FIFO for disabled streams.
++ */
++static int hub_events(struct hub *hub, int left, unsigned int mask)
++{
++	const u8 *p = hub->reply;
++
++	while (left >= 4) {
++		struct hub_sensor *sensor;
++		u32 type = get_unaligned_le32(p) - 0x200;
++		int count, stride, len, last, id, ret;
++		int value[3] = {};
++
++		for (id = 0; id < NUM_SENSORS; id++)
++			if (types[id] == (type == 32 ? 1 : type))
++				break;
++		if (id == NUM_SENSORS)
++			return 0;
++		if (left < 16)
++			return -EPROTO;
++		stride = type == 32 ? 10 : (id <= GYRO ? 16 : 8);
++		count = p[12];
++		len = count ? 12 + count * stride : 16;
++		if (len > left)
++			return -EPROTO;
++		last = count - 1;
++		if ((p[14] & BIT(1)) && (p[14] >> 2) == last)
++			last--; /* Calibration bias is not a sensor sample. */
++		if (last >= 0 && (mask & BIT(id))) {
++			ret = hub_decode(type, p + 16 + last * stride, value);
++			if (ret)
++				return ret;
++			sensor = &hub->sensors[id];
++			memcpy(sensor->latest, value, sizeof(value));
++			sensor->updated = jiffies;
++			sensor->batches++;
++			WRITE_ONCE(sensor->valid, true);
++		}
++		p += len;
++		left -= len;
++	}
++	return left ? -EPROTO : 0;
++}
++
++static int hub_drain(struct hub *hub, unsigned int mask)
++{
++	int i, ret;
++
++	for (i = 0; i < 8; i++) {
++		u8 now[8];
++
++		put_unaligned_le64(ktime_get_boottime_ns(), now);
++		ret = hub_query(hub, HUB_READ, now, sizeof(now));
++		if (ret <= 0)
++			return ret;
++		mutex_lock(&hub->lock);
++		ret = hub_events(hub, ret, mask);
++		mutex_unlock(&hub->lock);
++		if (ret)
++			return ret;
++		wake_up_interruptible(&hub->data);
++	}
++	return 0;
++}
++
++static unsigned int hub_demand(struct hub *hub)
++{
++	unsigned int mask = 0;
++	int i;
++
++	for (i = 0; i < NUM_SENSORS; i++) {
++		struct hub_sensor *s = &hub->sensors[i];
++
++		if (s->requested && time_before(jiffies, s->expires)) {
++			mask |= BIT(i);
++		} else {
++			s->requested = false;
++			WRITE_ONCE(s->valid, false);
++		}
++	}
++	return mask;
++}
++
++static int hub_sync(struct hub *hub, unsigned int old, unsigned int mask)
++{
++	int i, ret;
++
++	/* Empty pending batches before re-enabling a previously idle stream. */
++	if (mask & ~old) {
++		ret = hub_drain(hub, old & mask);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < NUM_SENSORS; i++) {
++		if (!((mask ^ old) & BIT(i)))
++			continue;
++		ret = hub_enable(hub, types[i], mask & BIT(i));
++		if (ret)
++			return ret;
++	}
++	return mask ? hub_drain(hub, mask) : 0;
++}
++
++static int hub_worker(void *arg)
++{
++	struct hub *hub = arg;
++	unsigned int mask, old = 0;
++	long delay = MAX_SCHEDULE_TIMEOUT;
++	int i, ret;
++
++	for (;;) {
++		wait_event_interruptible_timeout(hub->poll,
++			kthread_should_stop() || READ_ONCE(hub->kick), delay);
++		if (kthread_should_stop())
++			break;
++
++		mutex_lock(&hub->lock);
++		WRITE_ONCE(hub->kick, false);
++		mask = hub_demand(hub);
++		hub->polls++;
++		mutex_unlock(&hub->lock);
++
++		ret = hub_sync(hub, old, mask);
++		mutex_lock(&hub->lock);
++		if (ret) {
++			hub->errors++;
++			for (i = 0; i < NUM_SENSORS; i++)
++				WRITE_ONCE(hub->sensors[i].valid, false);
++			mask = 0;
++		}
++		hub->active = mask;
++		mutex_unlock(&hub->lock);
++		old = mask;
++		if (ret) {
++			dev_warn_ratelimited(&hub->spi->dev, "NanoHub error %d, resetting\n", ret);
++			hub_reset(hub);
++			delay = 0;
++		} else if (!mask) {
++			delay = MAX_SCHEDULE_TIMEOUT;
++		} else {
++			delay = msecs_to_jiffies(mask & (BIT(ACCEL) | BIT(GYRO)) ? 100 : 250);
++		}
++	}
++	if (old && hub_sync(hub, old, 0))
++		hub_reset(hub);
++	return 0;
++}
++
++static int hub_sample(struct hub_sensor *s, int axis, int *value)
++{
++	struct hub *hub = s->hub;
++	long ret;
++	bool motion = s->id <= GYRO;
++
++	mutex_lock(&hub->lock);
++	if (hub->stopping) {
++		mutex_unlock(&hub->lock);
++		return -ENODEV;
++	}
++	s->reader = task_tgid_nr(current);
++	s->reads++;
++	s->expires = jiffies + msecs_to_jiffies(motion && s->valid ? 800 : 4000);
++	if (!s->requested) {
++		s->requested = true;
++		WRITE_ONCE(hub->kick, true);
++		wake_up_interruptible(&hub->poll);
++	}
++	mutex_unlock(&hub->lock);
++
++	/* Light is read synchronously by the UI. On cold start let its next
++	 * timer tick collect lux instead of blocking the compositor.
++	 */
++	ret = wait_event_interruptible_timeout(hub->data,
++			READ_ONCE(s->valid) || READ_ONCE(hub->stopping),
++			msecs_to_jiffies(s->id == LIGHT ? 20 : 1800));
++	if (ret < 0)
++		return ret;
++	mutex_lock(&hub->lock);
++	if (hub->stopping) {
++		ret = -ENODEV;
++	} else if (!s->valid || (motion && time_after(jiffies, s->updated + HZ))) {
++		ret = -EAGAIN;
++	} else {
++		/* Keep consecutive x/y/z reads on the same batch across polls. */
++		if (!motion || !s->hold_until || time_after_eq(jiffies, s->hold_until)) {
++			memcpy(s->snapshot, s->latest, sizeof(s->snapshot));
++			s->hold_until = jiffies + msecs_to_jiffies(75);
++		}
++		*value = s->snapshot[axis];
++		ret = 0;
++	}
++	mutex_unlock(&hub->lock);
++	return ret;
++}
++
++static int hub_read_raw(struct iio_dev *indio, const struct iio_chan_spec *chan,
++			int *val, int *val2, long info)
++{
++	struct hub_sensor *s = iio_device_get_drvdata(indio);
++	int ret;
++
++	switch (info) {
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		*val = s->id <= GYRO ? 25 : 5;
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		*val = 0;
++		*val2 = s->id == ACCEL ? 4790039 : 1000;
++		return IIO_VAL_INT_PLUS_NANO;
++	case IIO_CHAN_INFO_RAW:
++		ret = hub_sample(s, chan->address, val);
++		return ret ?: IIO_VAL_INT;
++	case IIO_CHAN_INFO_PROCESSED:
++		ret = hub_sample(s, 0, val);
++		if (ret)
++			return ret;
++		*val2 = (*val % 1000) * 1000;
++		*val /= 1000;
++		return IIO_VAL_INT_PLUS_MICRO;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info hub_info = {
++	.read_raw = hub_read_raw,
++};
++
++static const struct iio_mount_matrix *hub_matrix(const struct iio_dev *indio,
++						const struct iio_chan_spec *chan)
++{
++	struct hub_sensor *s = iio_device_get_drvdata(indio);
++
++	return &s->hub->matrix;
++}
++
++static const struct iio_chan_spec_ext_info hub_ext[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, hub_matrix),
++	{}
++};
++
++#define HUB_AXIS(kind, axis, index) {					\
++	.type = kind, .modified = 1, .channel2 = IIO_MOD_##axis,	\
++	.address = index, .ext_info = hub_ext,				\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
++	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
++}
++
++#define HUB_SCALAR(kind) {						\
++	.type = kind, .info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),\
++	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
++}
++
++static const struct iio_chan_spec hub_channels[NUM_SENSORS][3] = {
++	[ACCEL] = { HUB_AXIS(IIO_ACCEL, X, 0), HUB_AXIS(IIO_ACCEL, Y, 1),
++		    HUB_AXIS(IIO_ACCEL, Z, 2) },
++	[GYRO] = { HUB_AXIS(IIO_ANGL_VEL, X, 0), HUB_AXIS(IIO_ANGL_VEL, Y, 1),
++		   HUB_AXIS(IIO_ANGL_VEL, Z, 2) },
++	[LIGHT] = { HUB_SCALAR(IIO_LIGHT) },
++	[PROX] = { HUB_SCALAR(IIO_PROXIMITY) },
++};
++
++/* A read-only snapshot for distinguishing actual shell reads from discovery. */
++static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct hub *hub = dev_get_drvdata(dev);
++	int len, i;
++
++	mutex_lock(&hub->lock);
++	len = sysfs_emit(buf, "pid=%d active=%x polls=%u errors=%u\n",
++			 task_pid_nr(hub->thread), hub->active, hub->polls, hub->errors);
++	for (i = 0; i < NUM_SENSORS; i++) {
++		struct hub_sensor *s = &hub->sensors[i];
++
++		len += sysfs_emit_at(buf, len, "%s reads=%u batches=%u reader=%d\n",
++				     names[i], s->reads, s->batches, s->reader);
++	}
++	mutex_unlock(&hub->lock);
++	return len;
++}
++static DEVICE_ATTR(stats, 0400, stats_show, NULL);
++static struct attribute *hub_attrs[] = { &dev_attr_stats.attr, NULL };
++static const struct attribute_group hub_group = { .attrs = hub_attrs };
++
++static void hub_stop(void *data)
++{
++	struct hub *hub = data;
++
++	mutex_lock(&hub->lock);
++	WRITE_ONCE(hub->stopping, true);
++	mutex_unlock(&hub->lock);
++	wake_up_interruptible(&hub->data);
++	kthread_stop(hub->thread);
++}
++
++static int hub_register(struct hub *hub)
++{
++	struct device *dev = &hub->spi->dev;
++	int i, ret;
++
++	ret = iio_read_mount_matrix(dev, &hub->matrix);
++	if (ret)
++		return ret;
++	init_waitqueue_head(&hub->poll);
++	init_waitqueue_head(&hub->data);
++	hub->thread = kthread_run(hub_worker, hub, "angler-nanohub");
++	if (IS_ERR(hub->thread))
++		return PTR_ERR(hub->thread);
++	ret = devm_add_action_or_reset(dev, hub_stop, hub);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < NUM_SENSORS; i++) {
++		struct hub_sensor *s = &hub->sensors[i];
++		struct iio_dev *indio = devm_iio_device_alloc(dev, 0);
++
++		if (!indio)
++			return -ENOMEM;
++		s->hub = hub;
++		s->id = i;
++		iio_device_set_drvdata(indio, s);
++		indio->name = names[i];
++		indio->info = &hub_info;
++		indio->modes = INDIO_DIRECT_MODE;
++		indio->channels = hub_channels[i];
++		indio->num_channels = i <= GYRO ? 3 : 1;
++		ret = devm_iio_device_register(dev, indio);
++		if (ret)
++			return ret;
++	}
++	return devm_device_add_group(dev, &hub_group);
++}
++
++static int angler_hub_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct gpio_desc *boot;
++	struct hub *hub;
++	u8 *v;
++	int ret;
++
++	hub = devm_kzalloc(dev, sizeof(*hub), GFP_KERNEL);
++	if (!hub)
++		return -ENOMEM;
++	hub->spi = spi;
++	mutex_init(&hub->lock);
++	spi_set_drvdata(spi, hub);
++	ret = devm_regulator_get_enable(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "NanoHub VDD\n");
++	ret = devm_regulator_get_enable(dev, "vio");
++	if (ret)
++		return dev_err_probe(dev, ret, "NanoHub VIO\n");
++
++	boot = devm_gpiod_get(dev, "boot", GPIOD_OUT_LOW);
++	if (IS_ERR(boot))
++		return dev_err_probe(dev, PTR_ERR(boot), "NanoHub BOOT0\n");
++	hub->select = devm_gpiod_get(dev, "select", GPIOD_OUT_LOW);
++	if (IS_ERR(hub->select))
++		return dev_err_probe(dev, PTR_ERR(hub->select), "NanoHub CS\n");
++	hub->wake = devm_gpiod_get(dev, "wake", GPIOD_OUT_LOW);
++	if (IS_ERR(hub->wake))
++		return dev_err_probe(dev, PTR_ERR(hub->wake), "NanoHub wake\n");
++	hub->ready = devm_gpiod_get(dev, "ready", GPIOD_IN);
++	if (IS_ERR(hub->ready))
++		return dev_err_probe(dev, PTR_ERR(hub->ready), "NanoHub IRQ1\n");
++	hub->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(hub->reset))
++		return dev_err_probe(dev, PTR_ERR(hub->reset), "NanoHub reset\n");
++	hub_reset(hub);
++	ret = hub_query(hub, HUB_VERSION, NULL, 0);
++	if (ret != 12)
++		return dev_err_probe(dev, ret < 0 ? ret : -EPROTO, "NanoHub FAIL\n");
++	v = hub->reply;
++	dev_info(dev, "NanoHub PASS crc=ok hw=%04x rev=%04x bl=%04x os=%04x variant=%08x\n",
++		 get_unaligned_le16(v), get_unaligned_le16(v + 2),
++		 get_unaligned_le16(v + 4), get_unaligned_le16(v + 6),
++		 get_unaligned_le32(v + 8));
++	return hub_register(hub);
++}
++
++static const struct spi_device_id angler_hub_ids[] = {
++	{ "angler-nanohub" }, {}
++};
++MODULE_DEVICE_TABLE(spi, angler_hub_ids);
++
++static struct spi_driver angler_hub = {
++	.driver = {
++		.name = "angler-nanohub",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.id_table = angler_hub_ids,
++	.probe = angler_hub_probe,
++};
++module_spi_driver(angler_hub);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Angler NanoHub IIO sensors");

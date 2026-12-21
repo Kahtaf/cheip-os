@@ -1,8 +1,16 @@
+From: Cheip OS angler port
+Subject: [PATCH] arm64: dts: qcom: add SPI NanoHub to the VN2 board
+
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "msm8994-huawei-angler-rev-101.dts"
++#include "angler-nanohub.dtsi"
 --- /dev/null
-+++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-sensors.dts
-@@ -0,0 +1,52 @@
++++ b/arch/arm64/boot/dts/qcom/angler-nanohub.dtsi
+@@ -0,0 +1,55 @@
 +// SPDX-License-Identifier: GPL-2.0-only
-+#include "msm8994-huawei-angler-camera.dts"
 +
 +&rpm_requests {
 +	regulators-0 {
@@ -40,6 +48,10 @@
 +		sensorhub@0 {
 +			compatible = "huawei,angler-nanohub";
 +			reg = <0>;
++			/* NanoHub events already use Android phone axes. */
++			mount-matrix = "1", "0", "0",
++				       "0", "1", "0",
++				       "0", "0", "1";
 +			/* Stock nanohub_spi_open overrides DT to mode 0. */
 +			spi-max-frequency = <9600000>;
 +			/* Hold CS across request, ACK and reply. */
