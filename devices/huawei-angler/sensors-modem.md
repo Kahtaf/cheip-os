@@ -3,8 +3,10 @@
 **Status** — The earlier one-shot probe passed on board 8023. The hub returned
 hardware 0x416e, bootloader 1, OS 0 and variant 0x310 with valid CRC. It
 delivered all four sensor types. The read-only modem and DSI checks passed.
-The everyday IIO driver has build and host coverage only. Validate it on
-the phone before treating rotation, lux or idle behavior as working.
+The everyday IIO driver passed there too: live acceleration and rotation
+rates, unbind and bind, idle with no polling, and five minutes of shell
+sampling (4614 reads, no error, worker 0.3% CPU). Light always read 0 lux,
+so it counts as unverified, and nobody has checked auto-rotate by hand.
 
 ## Rebuild
 
