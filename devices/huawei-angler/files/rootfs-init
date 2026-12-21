@@ -72,6 +72,8 @@ log "display: kicking MDP CTL0/CTL1 at 60 Hz"
 printf '\033[2J\033[H\n\n  Cheip OS bring-up on Nexus 6P (angler)\n  mainline %s\n\n' "$(uname -r)" > /dev/tty0
 
 # ---- USB gadget: CDC ECM (works on macOS without drivers) ----
+# The root shell (serial and telnet, no password) and the log server are for
+# development only: they start only if /etc/angler-usb-shell exists.
 udc=""
 for i in $(seq 1 30); do
 	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
@@ -96,8 +98,10 @@ if [ -n "$udc" ]; then
 	echo "ECM" > $G/configs/c.1/strings/0x409/configuration
 	ln -s $G/functions/ecm.usb0 $G/configs/c.1/
 	# Serial shell for the Mac (/dev/cu.usbmodem*): needs no IP setup or sudo there.
-	mkdir -p $G/functions/acm.GS0
-	ln -s $G/functions/acm.GS0 $G/configs/c.1/
+	if [ -e /etc/angler-usb-shell ]; then
+		mkdir -p $G/functions/acm.GS0
+		ln -s $G/functions/acm.GS0 $G/configs/c.1/
+	fi
 	echo "$udc" > $G/UDC && log "gadget bound to $udc" || log "gadget bind FAILED"
 	sleep 1
 	ifc=$(cat $G/functions/ecm.usb0/ifname 2>/dev/null)
@@ -114,20 +118,23 @@ lease_file /tmp/udhcpd.leases
 EOF
 	touch /tmp/udhcpd.leases
 	udhcpd /tmp/udhcpd.conf
-	telnetd -l /bin/sh -p 23
-	httpd -p 80 -h /www
-	log "network up on $ifc: telnet 172.16.42.1, http://172.16.42.1/log.txt"
+	if [ -e /etc/angler-usb-shell ]; then
+		telnetd -l /bin/sh -p 23
+		httpd -p 80 -h /www
+		log "USB root shell on: telnet 172.16.42.1, http://172.16.42.1/log.txt"
+	fi
+	log "network up on $ifc"
 fi
 
 # ---- serial shell on the ACM port, respawned ----
-( while true; do
+[ -e /etc/angler-usb-shell ] && ( while true; do
 	# A read/eval loop, not an interactive sh: ash's line editing sends ESC[6n
 	# at every prompt and blocks until the terminal answers. phone.py drives it.
 	[ -e /dev/ttyGS0 ] && setsid sh -c 'stty -F /dev/ttyGS0 raw -echo; exec < /dev/ttyGS0 > /dev/ttyGS0 2>&1; while IFS= read -r l; do eval "$l"; done'
 	sleep 1
 done ) &
 mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore 2>/dev/null
-log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
+[ -e /etc/angler-usb-shell ] && log "serial shell on ttyGS0: $(ls /dev/ttyGS* 2>/dev/null)"
 
 # ---- A53 cluster to 1555.2 MHz (cpuclk/, verified on this phone) ----
 # Waits for the RPM power domains to sync, holds the MX vote the stock kernel

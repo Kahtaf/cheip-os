@@ -78,9 +78,9 @@ The way back: flash a factory image from Google (`flash-all`).
 
 ## Known issues
 
-- `files/rootfs-init` is bring-up code: it opens a root shell on the USB
-  serial port without a password. Remove it before daily use. For
-  unattended tests, `/etc/angler-limit` (seconds of uptime) makes the phone
+- `touch /etc/angler-usb-shell` makes `files/rootfs-init` open a root shell
+  over USB (serial and telnet) without a password. The bring-up tests need
+  it; it is off by default. For unattended tests, `/etc/angler-limit` (seconds of uptime) makes the phone
   reboot itself.
 - Wi-Fi: no `clm_blob` exists for this chip in linux-firmware, so the
   firmware may offer fewer channels; no SAR or country tables from Android.
