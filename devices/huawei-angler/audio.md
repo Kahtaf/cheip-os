@@ -1,10 +1,10 @@
 # Angler VN2 speakers
 
 On board 8023, **playback verified by hardware pointer, not by ear**.
-The full GPU UI image with the shared DMA pool consumed 477184 of
-481280 silent frames in 9922 ms, with the shell still responsive on
-the same boot. The automatic ALSA defaults and repeated-open test
-below need a handset run. Receiver, jack and capture remain unavailable.
+The full check below passed there: silent playback through ALSA `default`,
+two clients at once, ten open/close cycles, both amplifiers off when idle
+and the ADSP still running after five minutes.
+Receiver, jack and capture remain unavailable.
 
 ## Everyday image
 
@@ -27,8 +27,8 @@ for this boot, preserving existing entries. The `Speaker` PCM converts to
 keys and slider use `amixer -M` with `Master`, initialized to 50 percent.
 The later Bluetooth override in `/etc/asound.conf` still takes priority.
 The media player uses GStreamer playbin and WebKit uses GStreamer for media.
-The browser disables Web Audio separately. There is one playback ring and
-no mixing daemon. Concurrent clients may get a busy device.
+The browser disables Web Audio separately. There is one playback ring, so
+`Speaker` goes through dmix: system sounds play over media without a daemon.
 
 Both MAX98925 gains start at code 6 (0 dB), with a kernel cap of 8
 (+2 dB). The shell adjusts attenuation, leaving amplifier gains fixed.

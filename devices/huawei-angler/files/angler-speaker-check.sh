@@ -23,9 +23,15 @@ alive() {
 	grep -qx running "$rp/state"
 	test "$(cat /proc/asound/card0/id)" = Angler
 }
+# A system sound may hold the mixer open: give it time to finish.
 idle() {
 	alive
-	grep -qx closed "$pcm"
+	for _ in $(seq 1 15); do
+		! grep -qx closed "$pcm" || return 0
+		sleep 1
+	done
+	echo "speaker still open" >&2
+	return 1
 }
 amps() {
 	for side in Left Right; do
@@ -62,6 +68,14 @@ done
 wait "$player"
 test "$last" -gt 300000
 idle
+# Two clients at once: a system sound must be able to play over media.
+timeout 9 aplay -q -D default -f S16_LE -r 44100 -c 2 -t raw -d 4 /dev/zero &
+player=$!
+sleep 1
+timeout 6 aplay -q -D default -f S16_LE -r 48000 -c 2 -t raw -d 1 /dev/zero
+wait "$player"
+idle
+echo "two clients mixed"
 for i in $(seq 1 10); do
 	timeout 6 aplay -q -D default -f S16_LE -r 48000 -c 2 -t raw -d 1 /dev/zero
 	idle
