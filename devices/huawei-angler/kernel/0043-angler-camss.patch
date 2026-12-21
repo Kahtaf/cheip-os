@@ -619,7 +619,45 @@ settle 27). Only enable RDI with a translated DMA domain.
  	if (id < camss->res->vfe_num) {
  		struct vfe_device *vfe = &camss->vfe[id];
  
-@@ -3557,6 +3701,7 @@
+@@ -3168,11 +3312,16 @@
+  */
+ static int camss_link_entities(struct camss *camss)
+ {
++	bool angler = of_device_is_compatible(camss->dev->of_node, "huawei,angler-vfe46");
+ 	int i, j, k;
+ 	int ret;
+ 
+ 	for (i = 0; i < camss->res->csiphy_num; i++) {
+ 		for (j = 0; j < camss->res->csid_num; j++) {
++			/* Angler wires each camera to its matching CSID. */
++			if (angler && (i != j || (i != 0 && i != 2)))
++				continue;
++
+ 			ret = media_create_pad_link(&camss->csiphy[i].subdev.entity,
+ 						    MSM_CSIPHY_PAD_SRC,
+ 						    &camss->csid[j].subdev.entity,
+@@ -3191,6 +3340,10 @@
+ 	if (camss->ispif) {
+ 		for (i = 0; i < camss->res->csid_num; i++) {
+ 			for (j = 0; j < camss->ispif->line_num; j++) {
++				/* Both Angler cameras share ISPIF0 and VFE0 RDI0. */
++				if (angler && (j || (i != 0 && i != 2)))
++					continue;
++
+ 				ret = media_create_pad_link(&camss->csid[i].subdev.entity,
+ 							    MSM_CSID_PAD_SRC,
+ 							    &camss->ispif->line[j].subdev.entity,
+@@ -3211,6 +3364,9 @@
+ 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
+ 					struct v4l2_subdev *ispif = &camss->ispif->line[i].subdev;
+ 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
++
++					if (angler && (i || j || k))
++						continue;
+ 
+ 					ret = media_create_pad_link(&ispif->entity,
+ 								    MSM_ISPIF_PAD_SRC,
+@@ -3557,6 +3713,7 @@
   *
   * Return 0 on success or a negative error code on failure
   */
@@ -627,7 +665,7 @@ settle 27). Only enable RDI with a translated DMA domain.
  static int camss_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -3610,6 +3755,16 @@
+@@ -3610,6 +3767,16 @@
  	ret = camss_init_subdevices(camss);
  	if (ret < 0)
  		goto err_genpd_cleanup;
@@ -644,7 +682,7 @@ settle 27). Only enable RDI with a translated DMA domain.
  
  	ret = dma_set_mask_and_coherent(dev, 0xffffffff);
  	if (ret)
-@@ -3714,6 +3869,54 @@
+@@ -3714,6 +3881,54 @@
  
  	camss_genpd_cleanup(camss);
  }
@@ -699,7 +737,7 @@ settle 27). Only enable RDI with a translated DMA domain.
  
  static const struct camss_resources msm8916_resources = {
  	.version = CAMSS_8x16,
-@@ -3862,6 +4065,7 @@
+@@ -3862,6 +4077,7 @@
  };
  
  static const struct of_device_id camss_dt_match[] = {
@@ -707,7 +745,7 @@ settle 27). Only enable RDI with a translated DMA domain.
  	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
  	{ .compatible = "qcom,msm8953-camss", .data = &msm8953_resources },
  	{ .compatible = "qcom,msm8996-camss", .data = &msm8996_resources },
-@@ -3927,7 +4131,42 @@
+@@ -3927,7 +4143,42 @@
  	},
  };
  
