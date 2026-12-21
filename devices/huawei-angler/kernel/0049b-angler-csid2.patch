@@ -1,0 +1,21 @@
+From: Cheip OS angler port
+Subject: [PATCH] camss: match Angler CSID2 control bits
+
+Match LineageOS android_kernel_huawei_angler e8c57cdbe230 camera_v2.
+
+--- a/drivers/media/platform/qcom/camss/camss-csid-4-1.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-4-1.c
+@@ -99,7 +99,12 @@
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_0);
+ 
+ 			val = phy->csiphy_id << 17;
+-			val |= 0x9;
++			if (csid->id == 2 &&
++			    of_device_is_compatible(csid->camss->dev->of_node,
++						    "huawei,angler-vfe46"))
++				val |= 0xf;
++			else
++				val |= 0x9;
+ 
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_1);
+ 		}
