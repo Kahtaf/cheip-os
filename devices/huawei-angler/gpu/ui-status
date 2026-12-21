@@ -7,7 +7,11 @@ up=$(cut -d. -f1 /proc/uptime)
 echo "uptime=$up"
 echo "driver=$(basename "$(readlink /sys/class/drm/card0/device/driver)")"
 echo "watchdog=$(pidof watchdog)"
-echo "kicker=$(pidof mem)"
+if [ -r /sys/class/backlight/angler/device/stats ]; then
+	echo "kicks-packets-errors=$(cat /sys/class/backlight/angler/device/stats)"
+else
+	echo "kicker=$(pidof mem)"
+fi
 if [ -e /sys/class/net/wlan0 ] && [ "$(basename "$(readlink /sys/class/net/wlan0/device/driver)")" = brcmfmac ]; then
 	echo wifi=wlan0
 fi

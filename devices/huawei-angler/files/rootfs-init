@@ -64,7 +64,10 @@ for pipe in "0x4000 0" "0x6000 360"; do
 	$M w $((P + 0x38)) 0x80000000			# SRC_OP_MODE: SW_PIX_EXT_OVERRIDE
 done
 /usr/local/bin/mem w $((MDP + 0x1018)) 0x1; /usr/local/bin/mem w $((MDP + 0x1218)) 0x2
-/usr/local/bin/mem k 60 $((MDP + 0x101c)) $((MDP + 0x121c)) &
+if ! echo 1 > /sys/class/backlight/angler/device/start; then
+	# Older kernels and boards without a matching LK handoff.
+	/usr/local/bin/mem k 60 $((MDP + 0x101c)) $((MDP + 0x121c)) &
+fi
 log "display: kicking MDP CTL0/CTL1 at 60 Hz"
 printf '\033[2J\033[H\n\n  Cheip OS bring-up on Nexus 6P (angler)\n  mainline %s\n\n' "$(uname -r)" > /dev/tty0
 

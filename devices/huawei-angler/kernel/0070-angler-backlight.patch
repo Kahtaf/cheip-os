@@ -1,0 +1,365 @@
+Subject: [PATCH] backlight: refresh both Angler VN2 links and drive DCS on the left
+
+Keep LK's simpledrm scanout. Require explicit refresh handoff after VIG
+setup and exclude paired CTL_START writes while sending HS FIFO commands.
+
+--- /dev/null
++++ b/drivers/video/backlight/angler.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* VN2 simpledrm only. LK owns panel setup, routing and clocks. */
++#include <linux/backlight.h>
++#include <linux/hrtimer.h>
++#include <linux/iopoll.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include "angler-dcs.h"
++
++struct angler {
++	void __iomem *ctl, *left, *right;
++	struct hrtimer timer;
++	spinlock_t lock;
++	bool started, command, need_on;
++	unsigned long kicks, errors, packets;
++};
++
++static enum hrtimer_restart refresh(struct hrtimer *timer)
++{
++	struct angler *a = container_of(timer, struct angler, timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&a->lock, flags);
++	if (!a->command) {
++		writel(1, a->ctl + 0x1c);
++		writel(1, a->ctl + 0x21c);
++		readl(a->ctl + 0x218);
++		a->kicks++;
++	}
++	spin_unlock_irqrestore(&a->lock, flags);
++	hrtimer_forward_now(timer, ns_to_ktime(NSEC_PER_SEC / 60));
++	return HRTIMER_RESTART;
++}
++
++/* Backlight core serializes updates. Skip timer ticks during a transfer,
++ * including the wait for the previous paired frame to drain.
++ */
++static int send_cmd(struct angler *a, unsigned int cmd, unsigned int level)
++{
++	int ret;
++
++	spin_lock_irq(&a->lock);
++	a->command = true;
++	spin_unlock_irq(&a->lock);
++	/* Let the just-posted CTL_START reach both hosts before polling. */
++	usleep_range(100, 200);
++	ret = transfer(a->left, a->right, short_write(cmd, level));
++	spin_lock_irq(&a->lock);
++	a->command = false;
++	if (ret)
++		a->errors++;
++	else
++		a->packets++;
++	spin_unlock_irq(&a->lock);
++	return ret;
++}
++
++static int update(struct backlight_device *bd)
++{
++	struct angler *a = bl_get_data(bd);
++	int level = backlight_get_brightness(bd);
++	int ret;
++
++	if (!READ_ONCE(a->started))
++		return -EAGAIN;
++	if (!level) {
++		if (a->need_on && bd->props.power != BACKLIGHT_POWER_ON)
++			return 0;
++		/* Even a lost completion might have blanked the panel. */
++		a->need_on = true;
++		ret = send_cmd(a, 0x28, 0);
++		msleep(60);
++		/* bl_power rolls back on failure, so an explicit unblank
++		 * request may be elided by the core. Try to undo a lost completion.
++		 */
++		if (ret && !send_cmd(a, 0x29, 0)) {
++			usleep_range(5000, 6000);
++			a->need_on = false;
++		}
++		return ret;
++	}
++	if (a->need_on) {
++		ret = send_cmd(a, 0x29, 0);
++		usleep_range(5000, 6000);
++		if (ret)
++			return ret;
++		a->need_on = false;
++	}
++	ret = send_cmd(a, 0x51, level);
++	usleep_range(1000, 1500);
++	return ret;
++}
++
++static const struct backlight_ops ops = { .update_status = update };
++
++/* Explicit ownership handoff after userspace has flushed both VIGs.
++ * Old init scripts with a /dev/mem kicker cannot enable DCS by accident.
++ */
++static ssize_t start_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct angler *a = dev_get_drvdata(dev);
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	spin_lock_irq(&a->lock);
++	if (!a->started) {
++		WRITE_ONCE(a->started, true);
++		hrtimer_start(&a->timer, ns_to_ktime(0), HRTIMER_MODE_REL);
++	}
++	spin_unlock_irq(&a->lock);
++	return count;
++}
++static DEVICE_ATTR_WO(start);
++
++static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct angler *a = dev_get_drvdata(dev);
++	unsigned long kicks, packets, errors;
++
++	spin_lock_irq(&a->lock);
++	kicks = a->kicks;
++	packets = a->packets;
++	errors = a->errors;
++	spin_unlock_irq(&a->lock);
++	return sysfs_emit(buf, "%lu %lu %lu\n", kicks, packets, errors);
++}
++static DEVICE_ATTR_RO(stats);
++
++static struct attribute *angler_attrs[] = {
++	&dev_attr_start.attr, &dev_attr_stats.attr, NULL
++};
++ATTRIBUTE_GROUPS(angler);
++
++static void stop(void *data)
++{
++	hrtimer_cancel(data);
++}
++
++static int angler_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW, .max_brightness = 255, .brightness = 128,
++	};
++	struct backlight_device *bd;
++	struct angler *a;
++	int ret;
++
++	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->ctl = devm_platform_ioremap_resource(pdev, 0);
++	a->left = devm_platform_ioremap_resource(pdev, 1);
++	a->right = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(a->ctl) || IS_ERR(a->left) || IS_ERR(a->right))
++		return -ENODEV;
++	if (!live(a->left) || !live(a->right))
++		return -ENODEV;
++	spin_lock_init(&a->lock);
++	hrtimer_setup(&a->timer, refresh, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	platform_set_drvdata(pdev, a);
++	ret = devm_add_action_or_reset(dev, stop, &a->timer);
++	if (ret)
++		return ret;
++	bd = devm_backlight_device_register(dev, "angler", dev, a, &ops, &props);
++	return PTR_ERR_OR_ZERO(bd);
++}
++
++static const struct of_device_id matches[] = {
++	{ .compatible = "huawei,angler-lk-backlight" }, {}
++};
++
++static struct platform_driver angler_driver = {
++	.probe = angler_probe,
++	.driver = {
++		.name = "angler-backlight",
++		.of_match_table = matches,
++		.dev_groups = angler_groups,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(angler_driver);
+--- /dev/null
++++ b/drivers/video/backlight/angler-dcs.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* MSM8994 6G offsets from the physical host base (XML + 4). */
++#define CTRL		0x004
++#define STATUS		0x008
++#define FIFO		0x00c
++#define DMA_CTRL	0x03c
++#define DMA_LEN		0x04c
++#define TOTAL		0x05c
++#define ACK_ERR		0x068
++#define PHY_ERR		0x0b4
++#define TIMEOUT_ERR	0x0c0
++#define TRIGGER		0x084
++#define DMA_GO		0x090
++#define INTR		0x110
++#define TPG		0x15c
++#define DATA		0x17c
++#define FIFO_RESET	0x1ec
++
++#define DMA_DONE	BIT(0)
++#define HOST_ERROR	BIT(24)
++#define W1C_STATUS	0x01110101
++#define HS_EMPTY	0x11110000
++#define FIFO_ERRORS	0xcccc4489
++
++static bool live(void __iomem *h)
++{
++	return readl(h + CTRL) == 0x1f5 && readl(h + TOTAL) == 0x0a0002d0;
++}
++
++static bool link_error(void __iomem *h)
++{
++	return (readl(h + INTR) & HOST_ERROR) ||
++	       (readl(h + STATUS) & BIT(31)) ||
++	       (readl(h + FIFO) & FIFO_ERRORS) ||
++	       readl(h + ACK_ERR) || (readl(h + PHY_ERR) & 0x11111) ||
++	       (readl(h + TIMEOUT_ERR) & 0x111);
++}
++
++static int idle(void __iomem *h)
++{
++	u32 v;
++	int ret;
++
++	ret = readl_poll_timeout(h + STATUS, v, !(v & 0x1f), 50, 25000);
++	if (ret)
++		return ret;
++	if (link_error(h))
++		return -EIO;
++	ret = readl_poll_timeout(h + FIFO, v, (v & HS_EMPTY) == HS_EMPTY,
++				 50, 5000);
++	return (v & FIFO_ERRORS) ? -EIO : ret;
++}
++
++/* Like mdss_dsi_cmd_dma_tpg_tx, with no IRQ handler or memory DMA.
++ * LK leaves software trigger selected and both command links enabled.
++ */
++static int transfer(void __iomem *h, void __iomem *right, u32 packet)
++{
++	u32 dma, len, masks, v;
++	int ret;
++
++	if (!live(h) || !live(right) || readl(h + TRIGGER) != 4 ||
++	    readl(h + TPG) || readl(h + DMA_CTRL) != 0x14000000)
++		return -ENODEV;
++	ret = idle(right);
++	if (!ret)
++		ret = idle(h);
++	if (ret)
++		return ret;
++
++	dma = readl(h + DMA_CTRL);
++	len = readl(h + DMA_LEN);
++	masks = readl(h + INTR) & ~W1C_STATUS;
++	/* Acknowledge only DMA_DONE. Preserve LK's 0x400 and MDP_DONE. */
++	writel(masks | DMA_DONE, h + INTR);
++	if (readl(h + INTR) & (DMA_DONE | HOST_ERROR))
++		return -EIO;
++
++	writel(dma & ~BIT(26), h + DMA_CTRL); /* HS */
++	writel(0x30006, h + TPG);
++	writel(packet, h + DATA);
++	writel(0, h + DATA); /* FIFO requires pairs of words */
++	writel(4, h + DMA_LEN);
++	writel(1, h + DMA_GO);
++	ret = readl_poll_timeout(h + INTR, v, v & (DMA_DONE | HOST_ERROR),
++				 25, 25000);
++	if (v & HOST_ERROR)
++		ret = -EIO;
++	if (!ret)
++		ret = idle(h);
++
++	/* Only clear faults observed after our clean preflight. Leave
++	 * inherited errors untouched. Permit an unblank retry after EIO.
++	 */
++	if (link_error(h)) {
++		ret = -EIO;
++		writel(readl(h + FIFO) & FIFO_ERRORS, h + FIFO);
++		writel(readl(h + STATUS) & BIT(31), h + STATUS);
++		writel(readl(h + TIMEOUT_ERR) & 0x111, h + TIMEOUT_ERR);
++		writel(readl(h + PHY_ERR) & 0x11111, h + PHY_ERR);
++		writel(readl(h + ACK_ERR), h + ACK_ERR);
++		writel(0, h + ACK_ERR);
++		writel(masks | HOST_ERROR, h + INTR);
++	}
++
++	/* Also unwind a missing completion. Never reset the live host. */
++	writel(1, h + FIFO_RESET);
++	writel(0, h + FIFO_RESET);
++	writel(0, h + TPG);
++	writel(len, h + DMA_LEN);
++	writel(dma, h + DMA_CTRL);
++	writel(masks | DMA_DONE, h + INTR);
++	v = readl(h + INTR);
++	if ((v & (DMA_DONE | HOST_ERROR)) || (v & ~W1C_STATUS) != masks ||
++	    readl(h + DMA_CTRL) != dma || readl(h + DMA_LEN) != len ||
++	    readl(h + TPG) || link_error(h) || link_error(right))
++		return -EIO;
++	return ret;
++}
++
++static u32 short_write(unsigned int cmd, unsigned int level)
++{
++	/* Last packet, VC0, DCS short write with zero or one parameter. */
++	return BIT(31) | ((cmd == 0x51 ? 0x15 : 0x05) << 16) |
++	       (level << 8) | cmd;
++}
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ # Backlight & LCD drivers
++
++obj-$(CONFIG_BACKLIGHT_ANGLER) += angler.o
+ 
+ obj-$(CONFIG_LCD_AMS369FG06)		+= ams369fg06.o
+ obj-$(CONFIG_LCD_CLASS_DEVICE)		+= lcd.o
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -144,6 +144,15 @@
+ 
+ if BACKLIGHT_CLASS_DEVICE
+ 
++config BACKLIGHT_ANGLER
++	bool "Angler VN2 bootloader panel backlight"
++	depends on ARCH_QCOM && OF && HIGH_RES_TIMERS
++	help
++	  Paired command refresh and DCS for the inherited simpledrm display.
++	  Enable only for board 8023 with the VN2 bootloader handoff.
++	  Userspace must start refresh after configuring both display pipes.
++	  Do not enable alongside a native MDSS display driver.
++
+ config BACKLIGHT_ATMEL_LCDC
+ 	bool "Atmel LCDC Contrast-as-Backlight control"
+ 	depends on FB_ATMEL
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
+@@ -6,6 +6,13 @@
+ };
+ 
+ / {
++	backlight@fd902000 {
++		compatible = "huawei,angler-lk-backlight";
++		reg = <0 0xfd902000 0 0x400>,
++		      <0 0xfd998000 0 0x200>,
++		      <0 0xfd9a0000 0 0x200>;
++	};
++
+ 	/* No compatible on this container, so of_platform_populate skips it. */
+ 	angler-diagnostics {
+ 		angler-camera-rails {

@@ -39,7 +39,10 @@ for m in angler_mx angler_s8; do
 	fi
 done
 # Invoke the probe after the installed init brings up ACM and the watchdog.
-sed '/^exec \/sbin\/init$/i sh /angler-gpu/ui-start' "$R/init" >"$G/init" || rescue hook
+# Upgrade the legacy kicker in the RAM copy only. A fresh /init already
+# performs this handoff and keeps mem as its fallback.
+sed -e '/^\/usr\/local\/bin\/mem k 60 /s@^\(.*\)$@if ! echo 1 > /sys/class/backlight/angler/device/start; then \1 fi@' \
+	-e '/^exec \/sbin\/init$/i sh /angler-gpu/ui-start' "$R/init" >"$G/init" || rescue hook
 chmod 755 "$G/init" || rescue mode
 # Avoid tearing down the old root mid-request. A missing radio must not
 # prevent USB or the watchdog starting. Set the path even on CPU boots.
