@@ -213,7 +213,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +
 +#define DMA_DONE	BIT(0)
 +#define HOST_ERROR	BIT(24)
-+#define W1C_STATUS	0x01110101
++#define W1C_STATUS	0x01110501
 +#define HS_EMPTY	0x11110000
 +#define FIFO_ERRORS	0xcccc4489
 +
@@ -251,11 +251,11 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 + */
 +static int transfer(void __iomem *h, void __iomem *right, u32 packet)
 +{
-+	u32 dma, len, masks, v;
++	u32 dma, len, masks, v, tpg = readl(h + TPG);
 +	int ret;
 +
 +	if (!live(h) || !live(right) || readl(h + TRIGGER) != 4 ||
-+	    readl(h + TPG) || readl(h + DMA_CTRL) != 0x14000000)
++	    (tpg & 3) || readl(h + DMA_CTRL) != 0x14000000)
 +		return -ENODEV;
 +	ret = idle(right);
 +	if (!ret)
@@ -266,7 +266,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	dma = readl(h + DMA_CTRL);
 +	len = readl(h + DMA_LEN);
 +	masks = readl(h + INTR) & ~W1C_STATUS;
-+	/* Acknowledge only DMA_DONE. Preserve LK's 0x400 and MDP_DONE. */
++	/* Acknowledge only DMA_DONE. Frame status (0x500) may change. */
 +	writel(masks | DMA_DONE, h + INTR);
 +	if (readl(h + INTR) & (DMA_DONE | HOST_ERROR))
 +		return -EIO;
@@ -301,14 +301,14 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	/* Also unwind a missing completion. Never reset the live host. */
 +	writel(1, h + FIFO_RESET);
 +	writel(0, h + FIFO_RESET);
-+	writel(0, h + TPG);
++	writel(tpg, h + TPG); /* LK leaves the select bit (4) set */
 +	writel(len, h + DMA_LEN);
 +	writel(dma, h + DMA_CTRL);
 +	writel(masks | DMA_DONE, h + INTR);
 +	v = readl(h + INTR);
 +	if ((v & (DMA_DONE | HOST_ERROR)) || (v & ~W1C_STATUS) != masks ||
 +	    readl(h + DMA_CTRL) != dma || readl(h + DMA_LEN) != len ||
-+	    readl(h + TPG) || link_error(h) || link_error(right))
++	    readl(h + TPG) != tpg || link_error(h) || link_error(right))
 +		return -EIO;
 +	return ret;
 +}

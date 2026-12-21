@@ -23,7 +23,11 @@ The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth c
 
 [Speaker playback](audio.md) on VN2 was verified by hardware pointer, not by ear. The default image includes the ALSA route and volume control.
 
-Missing: headphones, microphone, modem, camera streaming, brightness,
+Brightness and screen off use DCS commands to the panel (`kernel/0070`).
+210 commands, 200 of them during a drag, completed without a link error at a
+steady 60 Hz refresh. The visible effect still needs a person to confirm.
+
+Missing: headphones, microphone, modem, camera streaming,
 suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
 estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
 
@@ -95,7 +99,7 @@ The way back: flash a factory image from Google (`flash-all`).
 
 ## Next
 
-1. Native panel driver, brightness and GPU power management.
+1. Native panel driver and GPU power management.
 2. Suspend, headset audio and modem.
 3. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
    (`lk2nd/A57.md`); rail management and the other three are missing. Then
