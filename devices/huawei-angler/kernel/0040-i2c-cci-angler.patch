@@ -1,41 +1,94 @@
 From: Cheip OS angler port
-Subject: [PATCH] i2c: qcom-cci: try dual-master v1.5 timings on MSM8994
+Subject: [PATCH] i2c: balance MSM8994 CCI runtime PM and use v1.5 timings
 
 --- a/drivers/i2c/busses/i2c-qcom-cci.c
 +++ b/drivers/i2c/busses/i2c-qcom-cci.c
-@@ -583,7 +583,7 @@
- 	if (IS_ERR(cci->base))
- 		return PTR_ERR(cci->base);
+@@ -493,8 +493,7 @@
+ 	if (ret)
+ 		return ret;
  
--	/* Clocks */
-+	dev_info(dev, "CCI: probe, domain attached, getting clocks\n");
+-	cci_init(cci);
+-	return 0;
++	return cci_init(cci);
+ }
  
- 	ret = devm_clk_bulk_get_all(dev, &cci->clocks);
- 	if (ret < 0)
-@@ -609,8 +609,9 @@
- 		goto disable_clocks;
- 	}
+ static int __maybe_unused cci_suspend(struct device *dev)
+@@ -507,7 +506,13 @@
  
-+	dev_info(dev, "CCI: clocks on, reading HW version\n");
- 	val = readl(cci->base + CCI_HW_VERSION);
--	dev_dbg(dev, "CCI HW version = 0x%08x", val);
-+	dev_info(dev, "CCI HW version = 0x%08x\n", val);
+ static int __maybe_unused cci_resume(struct device *dev)
+ {
+-	cci_resume_runtime(dev);
++	int ret;
++
++	if (pm_runtime_suspended(dev))
++		return 0;
++	ret = cci_resume_runtime(dev);
++	if (ret)
++		return ret;
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_request_autosuspend(dev);
  
- 	ret = cci_reset(cci);
- 	if (ret < 0)
-@@ -620,6 +621,7 @@
- 	if (ret < 0)
- 		goto error;
+@@ -622,7 +627,14 @@
  
-+	dev_info(dev, "CCI: reset and init done\n");
  	pm_runtime_set_autosuspend_delay(dev, MSEC_PER_SEC);
  	pm_runtime_use_autosuspend(dev);
- 	pm_runtime_set_active(dev);
-@@ -788,6 +790,8 @@
+-	pm_runtime_set_active(dev);
++	ret = pm_runtime_set_active(dev);
++	if (ret) {
++		dev_err(dev, "CCI initial PM state failed: %d\n", ret);
++		pm_runtime_dont_use_autosuspend(dev);
++		goto error;
++	}
++	/* Keep the controller powered while registering both adapters. */
++	pm_runtime_get_noresume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	for (i = 0; i < cci->data->num_masters; i++) {
+@@ -636,10 +648,13 @@
+ 		}
+ 	}
+ 
++	pm_runtime_put_autosuspend(dev);
+ 	return 0;
+ 
+ error_i2c:
++	pm_runtime_put_noidle(dev);
+ 	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
+ 	pm_runtime_dont_use_autosuspend(dev);
+ 
+ 	for (--i ; i >= 0; i--) {
+@@ -659,6 +674,7 @@
+ static void cci_remove(struct platform_device *pdev)
+ {
+ 	struct cci *cci = platform_get_drvdata(pdev);
++	int ret = pm_runtime_resume_and_get(&pdev->dev);
+ 	int i;
+ 
+ 	for (i = 0; i < cci->data->num_masters; i++) {
+@@ -666,11 +682,17 @@
+ 			i2c_del_adapter(&cci->master[i].adap);
+ 			of_node_put(cci->master[i].adap.dev.of_node);
+ 		}
+-		cci_halt(cci, i);
++		if (!ret)
++			cci_halt(cci, i);
+ 	}
+ 
+ 	disable_irq(cci->irq);
+ 	pm_runtime_disable(&pdev->dev);
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++	if (!ret) {
++		pm_runtime_put_noidle(&pdev->dev);
++		cci_disable_clocks(cci);
++	}
+ 	pm_runtime_set_suspended(&pdev->dev);
+ }
+ 
+@@ -788,6 +810,7 @@
  static const struct of_device_id cci_dt_match[] = {
  	{ .compatible = "qcom,msm8226-cci", .data = &cci_v1_data},
  	{ .compatible = "qcom,msm8974-cci", .data = &cci_v1_5_data},
-+	/* Angler stock fast-mode timing matches v1.5 at 19.2 MHz. */
 +	{ .compatible = "qcom,msm8994-cci", .data = &cci_v1_5_data },
  	{ .compatible = "qcom,msm8996-cci", .data = &cci_v2_data},
  
