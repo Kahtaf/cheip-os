@@ -1,8 +1,8 @@
 # Google Nexus 6P (huawei-angler)
 
-Work in progress. Cheip OS boots from the internal memory, the shell shows and
-takes touch, and the phone charges. It still needs a computer to start: the
-boot image is sent with `fastboot boot` every time (see "Next").
+Work in progress. Cheip OS boots from the internal memory without a computer
+(lk2nd and the Cheip OS boot image in `boot`), the shell shows and takes
+touch, and the phone charges. `reboot` comes back to Cheip OS.
 
 Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 
@@ -58,10 +58,21 @@ computer and a USB cable. Everything on the phone is erased.
    walk keeps the shell from starting for about 70 s (11 s without it).
 3. Start fastboot (Volume Down + Power) and write the rootfs:
    `fastboot flash userdata cheip-root.simg` (a sparse image, `img2simg`).
-4. Erase `boot` and `recovery` so a reset lands in fastboot and not in
-   Android: `fastboot erase boot`, `fastboot erase recovery`.
-5. Every start: `fastboot boot lk2nd.img`, wait for lk2nd's fastboot, then
-   `fastboot boot out/boot.img`.
+4. Clear Android's pending boot command and remove its recovery:
+   `fastboot erase misc`, `fastboot erase recovery`. Android leaves a
+   `boot-recovery` command in `misc` (for example after RescueParty); with
+   it the bootloader tries recovery at every start and, with recovery
+   empty, stops in fastboot.
+5. Install lk2nd (the SMP build) in `boot`: `fastboot flash boot lk2nd.img`,
+   then `fastboot reboot`. With nothing behind it yet, lk2nd stays in its
+   own fastboot (product `lk2nd-msm8994`).
+6. From lk2nd's fastboot: `fastboot flash boot out/boot.img`. lk2nd writes it
+   512 KiB into `boot`, after itself. `fastboot reboot` starts Cheip OS; so
+   does Power from now on. The screen stays black until the shell starts.
+
+To start a test image from a computer instead: hold Volume Down + Power for
+the bootloader, `fastboot boot lk2nd.img`, then `fastboot boot` the image
+from lk2nd's fastboot.
 
 The way back: flash a factory image from Google (`flash-all`).
 
@@ -71,7 +82,6 @@ The way back: flash a factory image from Google (`flash-all`).
   serial port without a password. Remove it before daily use. For
   unattended tests, `/etc/angler-limit` (seconds of uptime) makes the phone
   reboot itself.
-- A reboot from the running system takes 4-6 minutes to reach fastboot.
 - Wi-Fi: no `clm_blob` exists for this chip in linux-firmware, so the
   firmware may offer fewer channels; no SAR or country tables from Android.
   PCIe keeps S4, L12 and L28 on, which costs idle power.
@@ -83,9 +93,8 @@ The way back: flash a factory image from Google (`flash-all`).
 
 ## Next
 
-1. Boot without a computer: lk2nd in `boot`, the Cheip OS boot image after it.
-2. Native panel driver, brightness and GPU power management.
-3. Suspend, audio and modem.
-4. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
+1. Native panel driver, brightness and GPU power management.
+2. Suspend, audio and modem.
+3. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
    (`lk2nd/A57.md`); rail management and the other three are missing. Then
    cpufreq instead of a fixed clock.

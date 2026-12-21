@@ -1,9 +1,9 @@
 {
-  "_": "Install steps for the Google Nexus 6P (huawei-angler). Cheip OS goes to userdata; for now the phone is started from a computer every time (fastboot boot).",
+  "_": "Install steps for the Google Nexus 6P (huawei-angler). Cheip OS goes to userdata; lk2nd and the Cheip OS boot image go to boot, so the phone starts without a computer.",
   "methods": {
     "fastboot": {
-      "name": { "en": "Install to the internal memory (fastboot, started from a computer)" },
-      "summary": { "en": "Replaces Android. Cheip OS goes to the userdata partition; lk2nd and the boot image are sent from the computer at every start." },
+      "name": { "en": "Install to the internal memory (fastboot)" },
+      "summary": { "en": "Replaces Android. Cheip OS goes to the userdata partition, lk2nd and the Cheip OS boot image to the boot partition." },
       "requirements": { "en": [
         "Nexus 6P with the bootloader unlocked (fastboot flashing unlock)",
         "A USB data cable and fastboot on the computer",
@@ -12,9 +12,9 @@
       "steps": [
         { "title": { "en": "Start fastboot" }, "body": { "en": "With the phone off, hold Volume Down + Power." } },
         { "title": { "en": "Write Cheip OS" }, "body": { "en": "`fastboot flash userdata cheip-root.simg`" } },
-        { "title": { "en": "Remove Android's boot images" }, "body": { "en": "`fastboot erase boot` and `fastboot erase recovery`, so a reset comes back to fastboot." } },
-        { "title": { "en": "Start lk2nd" }, "body": { "en": "`fastboot boot lk2nd.img`, then wait a few seconds for its fastboot." } },
-        { "title": { "en": "Start Cheip OS" }, "body": { "en": "`fastboot boot boot.img`. Repeat these last two steps at every start." } }
+        { "title": { "en": "Clear Android's boot command" }, "body": { "en": "`fastboot erase misc` and `fastboot erase recovery`. Otherwise the bootloader tries Android's recovery at every start and stops in fastboot." } },
+        { "title": { "en": "Install lk2nd" }, "body": { "en": "`fastboot flash boot lk2nd.img`, then `fastboot reboot`. lk2nd starts its own fastboot." } },
+        { "title": { "en": "Install the Cheip OS boot image" }, "body": { "en": "From lk2nd's fastboot: `fastboot flash boot boot.img` (lk2nd puts it after itself), then `fastboot reboot`. The screen stays black until Cheip OS starts." } }
       ],
       "revert": { "en": "Flash a Nexus 6P factory image from Google with its flash-all script." }
     }
