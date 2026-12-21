@@ -1,0 +1,149 @@
+From: Cheip OS angler port
+Subject: [PATCH] iommu: use short descriptors for Angler VFE CB0
+
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -216,28 +216,31 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-/* GPU SMMU v1 uses short descriptors. Only the two nonsecure
+- * context pages are accessible. Firmware owns global stream routing.
+- */
+-static int msm8994_gpu_attach(struct qcom_iommu_domain *d,
+-			      const struct io_pgtable_cfg *cfg)
++/* Only the dedicated Angler VFE and GPU use short descriptors. */
++static bool msm8994_short_desc(const struct qcom_iommu_dev *iommu)
++{
++	return iommu->gpu_v1 || iommu->vfe_managed;
++}
++
++static __always_inline int msm8994_v1_attach(struct qcom_iommu_domain *d,
++			      const struct io_pgtable_cfg *cfg, int banks)
+ {
+ 	struct iommu_fwspec *fw = d->fwspec;
+ 	u32 ctl = ARM_SMMU_SCTLR_S1_ASIDPNE | ARM_SMMU_SCTLR_CFRE |
+ 		  ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_TRE;
+ 	int i;
+ 
+-	if (fw->num_ids != 2 || fw->ids[0] != 0 || fw->ids[1] != 1 ||
++	if (fw->num_ids != banks || fw->ids[0] != 0 || (banks == 2 && fw->ids[1] != 1) ||
+ 	    cfg->arm_v7s_cfg.tcr || !(cfg->arm_v7s_cfg.ttbr & 0xffffc000))
+ 		return -EINVAL;
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		if (ctx->secured_ctx || iommu_readl(ctx, ARM_SMMU_CB_FSR) ||
+ 		    (!ctx->domain && iommu_readl(ctx, ARM_SMMU_CB_SCTLR)))
+ 			return -EBUSY;
+ 	}
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
+@@ -249,7 +252,7 @@
+ 		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, ctl);
+ 	}
+ 	qcom_iommu_tlb_inv_context(d);
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		ctx->domain = &d->domain;
+@@ -259,10 +262,11 @@
+ 		    iommu_readl(ctx, ARM_SMMU_CB_FSR))
+ 			goto disable;
+ 	}
+-	dev_info(d->iommu->dev, "ARM_V7S CB0 and CB1 enabled\n");
++	if (banks == 2)
++		dev_info(d->iommu->dev, "ARM_V7S CB0 and CB1 enabled\n");
+ 	return 0;
+ disable:
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < banks; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(d, i);
+ 
+ 		writel(0, ctx->base + ARM_SMMU_CB_SCTLR);
+@@ -271,6 +275,24 @@
+ 	qcom_iommu_tlb_inv_context(d);
+ 	return -EIO;
+ }
++
++static noinline int msm8994_gpu_attach(struct qcom_iommu_domain *d,
++				      const struct io_pgtable_cfg *cfg)
++{
++	return msm8994_v1_attach(d, cfg, 2);
++}
++
++static noinline int msm8994_vfe_attach(struct qcom_iommu_domain *d,
++				      const struct io_pgtable_cfg *cfg)
++{
++	return msm8994_v1_attach(d, cfg, 1);
++}
++
++static int msm8994_short_attach(struct qcom_iommu_domain *d,
++				const struct io_pgtable_cfg *cfg)
++{
++	return d->iommu->gpu_v1 ? msm8994_gpu_attach(d, cfg) : msm8994_vfe_attach(d, cfg);
++}
+ 
+ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 				  struct qcom_iommu_dev *qcom_iommu,
+@@ -285,8 +307,8 @@
+ 
+ 	mutex_lock(&qcom_domain->init_mutex);
+ 	if (qcom_domain->iommu) {
+-		if (qcom_domain->iommu == qcom_iommu && qcom_iommu->gpu_v1)
+-			ret = msm8994_gpu_attach(qcom_domain,
++		if (qcom_domain->iommu == qcom_iommu && msm8994_short_desc(qcom_iommu))
++			ret = msm8994_short_attach(qcom_domain,
+ 					       &io_pgtable_ops_to_pgtable(qcom_domain->pgtbl_ops)->cfg);
+ 		goto out_unlock;
+ 	}
+@@ -302,12 +324,13 @@
+ 	qcom_domain->iommu = qcom_iommu;
+ 	qcom_domain->fwspec = fwspec;
+ 
+-	if (qcom_iommu->gpu_v1) {
++	if (msm8994_short_desc(qcom_iommu)) {
++		pgtbl_cfg.coherent_walk = false;
+ 		pgtbl_cfg.quirks = IO_PGTABLE_QUIRK_ARM_NS;
+ 		pgtbl_cfg.oas = 32;
+ 		pgtbl_cfg.pgsize_bitmap = SZ_4K;
+ 	}
+-	pgtbl_ops = alloc_io_pgtable_ops(qcom_iommu->gpu_v1 ? ARM_V7S : ARM_32_LPAE_S1,
++	pgtbl_ops = alloc_io_pgtable_ops(msm8994_short_desc(qcom_iommu) ? ARM_V7S : ARM_32_LPAE_S1,
+ 					 &pgtbl_cfg, qcom_domain);
+ 	if (!pgtbl_ops) {
+ 		dev_err(qcom_iommu->dev, "failed to allocate pagetable ops\n");
+@@ -320,8 +346,8 @@
+ 	domain->geometry.aperture_end = (1ULL << pgtbl_cfg.ias) - 1;
+ 	domain->geometry.force_aperture = true;
+ 
+-	if (qcom_iommu->gpu_v1) {
+-		ret = msm8994_gpu_attach(qcom_domain, &pgtbl_cfg);
++	if (msm8994_short_desc(qcom_iommu)) {
++		ret = msm8994_short_attach(qcom_domain, &pgtbl_cfg);
+ 		if (ret) {
+ 			free_io_pgtable_ops(pgtbl_ops);
+ 			goto out_clear_iommu;
+@@ -676,13 +699,13 @@
+ 	struct qcom_iommu_domain *d = to_qcom_iommu_domain(domain);
+ 	int i;
+ 
+-	if (!d->iommu || !d->iommu->gpu_v1)
++	if (!d->iommu || !msm8994_short_desc(d->iommu))
+ 		return 0;
+-	/* v1 can cache negative lookups. Drop local translations on both
+-	 * contexts after installing GEM pages. The domain stays powered.
++	/* v1 can cache negative lookups. Drop local translations on active
++	 * contexts after installing new pages. The domain stays powered.
+ 	 */
+ 	wmb();
+-	for (i = 0; i < 2; i++)
++	for (i = 0; i < (d->iommu->gpu_v1 ? 2 : 1); i++)
+ 		iommu_writel(to_ctx(d, i), 0x618 /* CB_TLBIALL */, 0);
+ 	qcom_iommu_tlb_sync(d);
+ 	return 0;
