@@ -101,7 +101,7 @@ Subject: [PATCH] arm64: describe Angler front camera, CCI and VFE0
 +			remote-endpoint = <&phy2_in>;
 +			clock-lanes = <1>;
 +			data-lanes = <0 2>;
-+			link-frequencies = /bits/ 64 <442000000>;
++			link-frequencies = /bits/ 64 <442000000 328000000>;
 +		};
 +	};
 +};
