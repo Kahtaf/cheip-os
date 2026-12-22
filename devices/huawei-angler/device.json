@@ -14,18 +14,21 @@
     "usb",
     "power-key",
     "wifi",
-    "cpufreq"
-  ],
-  "missing": [
     "bluetooth",
     "audio",
-    "modem",
     "camera",
+    "sensors",
     "backlight",
-    "suspend",
-    "a57-cores",
     "boot-without-computer"
   ],
+  "missing": [
+    "microphone",
+    "headphones",
+    "modem",
+    "suspend",
+    "cpufreq",
+    "a57-cores"
+  ],
   "install": "emmc",
-  "notes": "MSM8994 (Snapdragon 810), 3 GB RAM, Adreno 430, 1440x2560 AMOLED (Samsung s6e3ha3, dual-DSI command mode). pmaports kernel linux-postmarketos-qcom-msm8994 (6.16) with the patches in kernel/. lk2nd 23.1 with an msm8994 SMP patch starts the four A53 cores (the A57 cluster stays off: Nexus 6P boot loops are usually blamed on it). Cheip OS runs from userdata. Slint FemtoVG renders through Mesa freedreno on the Adreno 430 at 180 MHz. KMSRO shares 720x1280 buffers with simpledrm. MDP scales them 2x to the panel with a 60 Hz refresh kick. The shell falls back to software if GPU checks fail. A53 cluster at 1555.2 MHz (S8 voltage set by kernel modules). Wi-Fi: BCM4358 on PCIe. Tested on ANGLER-VN2 (board-id 8023). Work in progress."
+  "notes": "MSM8994 (Snapdragon 810), 3 GB RAM, Adreno 430, 1440x2560 AMOLED (Samsung s6e3ha3, dual-DSI command mode). pmaports kernel linux-postmarketos-qcom-msm8994 (6.16) with the patches in kernel/. lk2nd 23.1 with an msm8994 SMP patch starts the four A53 cores (the A57 cluster stays off: Nexus 6P boot loops are usually blamed on it). Cheip OS runs from userdata. Slint FemtoVG renders through Mesa freedreno on the Adreno 430 at 180 MHz. KMSRO shares 720x1280 buffers with simpledrm. MDP scales them 2x to the panel with a 60 Hz refresh kick. The shell falls back to software if GPU checks fail. A53 cluster at 1555.2 MHz (S8 voltage set by kernel modules). Wi-Fi and Bluetooth: BCM4358. Speakers: Q6 with two MAX98925. Cameras: IMX179 front, IMX377 rear (focus and flash not driven). Tested on ANGLER-VN2 (board-id 8023). Work in progress."
 }

@@ -14,22 +14,25 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Charging, battery | PMI8994 SMBCHG and fuel gauge (`kernel/0008`-`0010`), conservative limits: 4.2 V, 1 A |
 | CPU | four A53 cores (lk2nd patch in `lk2nd/`), 1555.2 MHz, the stock maximum (`cpuclk/`) |
 | Wi-Fi | BCM4358 on PCIe RC1 (`kernel/0011`-`0015`, brcmfmac): scans on 2.4 and 5 GHz, connected and loaded web pages |
+| Bluetooth | same chip: turns on and finds devices from Settings (`kernel/0032`, `0033`, `0035`) |
+| Cameras | front IMX179 (8 MP), rear IMX377 (12 MP): preview at about 20 fps, photos, video ([camera.md](camera.md)) |
+| Speakers | Q6 DSP and two MAX98925 ([audio.md](audio.md)), checked by hardware pointer |
+| Brightness | DCS commands to the panel (`kernel/0070`): 210 commands without a link error at 60 Hz |
+| Sensors | accelerometer and gyroscope through the NanoHub ([sensors-modem.md](sensors-modem.md)) |
+| Vibration, clock | PMI8994 motor, felt by the accelerometer (`kernel/0030`, `0031`); PMIC RTC |
 | Power key, USB | USB gadget: network and a serial console |
 | Reset | through the PM8994 PMIC watchdog (`kernel/0004`, `0005`, `0007`), the only reset that works |
 
 [Adreno 430](gpu/README.md) passed two DRM submissions and GPU memory readback. The [default VN2 image](gpu/UI.md) passed both FD430 pixel tests. On the writable rootfs the shell used FemtoVG without a restart. The tester reported smoother interaction and successful browsing. No frame rate was measured in that trial.
 
-The rootfs profiles now include the RTC, RGB indicator, vibrator and Bluetooth controller with ROM LE discovery. The [front camera](camera.md) uses a modular IMX179 and CAMSS stack in the VN2 profile.
+Missing: headphones, microphone (videos are silent), modem, rear focus,
+stabilizer and flash, suspend, cpufreq, the A57 cores, a calibrated fuel
+gauge (the percentage is estimated from the battery voltage while the gauge
+reads zero, `kernel/0016`).
 
-[Speaker playback](audio.md) on VN2 was verified by hardware pointer, not by ear. The default image includes the ALSA route and volume control.
-
-Brightness and screen off use DCS commands to the panel (`kernel/0070`).
-210 commands, 200 of them during a drag, completed without a link error at a
-steady 60 Hz refresh. The visible effect still needs a person to confirm.
-
-Missing: headphones, microphone, modem, rear camera,
-suspend, cpufreq, the A57 cores, a calibrated fuel gauge (the percentage is
-estimated from the battery voltage while the gauge reads zero, `kernel/0016`).
+Not checked by a person yet: how the speakers sound, how brightness looks,
+pairing a Bluetooth device, auto-rotate, and a rear photo of a lit scene. The
+light sensor has only ever read 0 lux.
 
 ## Install
 
@@ -101,7 +104,7 @@ The way back: flash a factory image from Google (`flash-all`).
 ## Next
 
 1. Native panel driver and GPU power management.
-2. Suspend, headset audio and modem.
+2. Suspend, microphone and headset audio, rear focus, modem.
 3. The A57 cluster: one core starts with an experimental, opt-in lk2nd patch
    (`lk2nd/A57.md`); rail management and the other three are missing. Then
    cpufreq instead of a fixed clock.
