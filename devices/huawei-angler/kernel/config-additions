@@ -49,3 +49,6 @@ CONFIG_BRCMFMAC_PCIE=y
 # modular CCI fragments on rootfs boots. Leave CAMSS and ADSP experiments out.
 # CONFIG_VIDEO_QCOM_CAMSS is not set
 # CONFIG_QCOM_Q6V5_PAS is not set
+
+# Driver core debugging logs a line per drawn frame through the OPP table
+# CONFIG_DEBUG_DRIVER is not set
