@@ -9,12 +9,14 @@ swaps red and blue. So send the stock power-on sequence on every unblank
 and on the first update after boot. Tested by pulsing the panel's reset
 GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 
+With the screen off, put the panel to sleep and stop sending frames.
+
 Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 100 mA votes, so nothing else can turn them off or to low power.
 
 --- /dev/null
 +++ b/drivers/video/backlight/angler.c
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,260 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* VN2 simpledrm only. LK owns panel setup, routing and clocks. */
 +#include <linux/backlight.h>
@@ -31,6 +33,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	spinlock_t lock;
 +	bool started, command, need_on, blanked;
 +	unsigned long kicks, errors, packets;
++	ktime_t slept;
 +};
 +
 +static enum hrtimer_restart refresh(struct hrtimer *timer)
@@ -83,8 +86,16 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +{
 +	int ret;
 +
++	/* Sleep-in needs 120 ms before the panel may wake (stock waits 180). */
++	if (a->blanked) {
++		s64 left = 180 - ktime_ms_delta(ktime_get(), a->slept);
++
++		if (left > 0)
++			msleep(left);
++	}
 +	ret = DCS(a, 0x11);
 +	usleep_range(5000, 6000);
++	hrtimer_start(&a->timer, ns_to_ktime(0), HRTIMER_MODE_REL);
 +	ret = ret ?: DCS(a, 0x2a, 0x00, 0x00, 0x05, 0x9f);
 +	ret = ret ?: DCS(a, 0x2b, 0x00, 0x00, 0x09, 0xff);
 +	ret = ret ?: DCS(a, 0xf0, 0x5a, 0x5a);
@@ -128,13 +139,25 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +		/* bl_power rolls back on failure, so an explicit unblank
 +		 * request may be elided by the core. Try to undo a lost completion.
 +		 */
-+		if (ret && !DCS(a, 0x29))
-+			usleep_range(5000, 6000);
-+		a->blanked = !ret;
-+		return ret;
++		if (ret) {
++			if (!DCS(a, 0x29))
++				usleep_range(5000, 6000);
++			return ret;
++		}
++		/* Panel asleep and no more frames: a dark screen was still being
++		 * fed 60 frames a second. A failed 0x10 only costs power.
++		 */
++		hrtimer_cancel(&a->timer);
++		DCS(a, 0x10);
++		a->slept = ktime_get();
++		a->blanked = true;
++		return 0;
 +	}
 +	if (a->need_on) {
 +		ret = panel_on(a);
++		/* The core keeps the old state on an error, so try once more here. */
++		if (ret)
++			ret = panel_on(a);
 +		if (ret)
 +			return ret;
 +		a->need_on = false;
