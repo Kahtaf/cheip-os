@@ -3,9 +3,15 @@ Subject: [PATCH] backlight: refresh both Angler VN2 links and drive DCS on the l
 Keep LK's simpledrm scanout. Require explicit refresh handoff after VIG
 setup and exclude paired CTL_START writes while sending HS FIFO commands.
 
+A panel that lost its state (reset or a supply dip) comes back asleep with
+default settings: display-on alone leaves it black, and sleep-out alone
+swaps red and blue. So send the stock power-on sequence on every unblank
+and on the first update after boot. Tested by pulsing the panel's reset
+GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
+
 --- /dev/null
 +++ b/drivers/video/backlight/angler.c
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,222 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* VN2 simpledrm only. LK owns panel setup, routing and clocks. */
 +#include <linux/backlight.h>
@@ -19,7 +25,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	void __iomem *ctl, *left, *right;
 +	struct hrtimer timer;
 +	spinlock_t lock;
-+	bool started, command, need_on;
++	bool started, command, need_on, blanked;
 +	unsigned long kicks, errors, packets;
 +};
 +
@@ -43,7 +49,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +/* Backlight core serializes updates. Skip timer ticks during a transfer,
 + * including the wait for the previous paired frame to drain.
 + */
-+static int send_cmd(struct angler *a, unsigned int cmd, unsigned int level)
++static int send_cmd(struct angler *a, const u8 *cmd, size_t len)
 +{
 +	int ret;
 +
@@ -52,7 +58,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	spin_unlock_irq(&a->lock);
 +	/* Let the just-posted CTL_START reach both hosts before polling. */
 +	usleep_range(100, 200);
-+	ret = transfer(a->left, a->right, short_write(cmd, level));
++	ret = transfer(a->left, a->right, cmd, len);
 +	spin_lock_irq(&a->lock);
 +	a->command = false;
 +	if (ret)
@@ -63,38 +69,74 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	return ret;
 +}
 +
++#define DCS(a, ...) ({						\
++	static const u8 cmd[] = { __VA_ARGS__ };		\
++	send_cmd(a, cmd, sizeof(cmd));				\
++})
++
++/* Stock S6E3HA3X01 on sequence. Harmless on a panel that kept its state. */
++static int panel_on(struct angler *a)
++{
++	int ret;
++
++	ret = DCS(a, 0x11);
++	usleep_range(5000, 6000);
++	ret = ret ?: DCS(a, 0x2a, 0x00, 0x00, 0x05, 0x9f);
++	ret = ret ?: DCS(a, 0x2b, 0x00, 0x00, 0x09, 0xff);
++	ret = ret ?: DCS(a, 0xf0, 0x5a, 0x5a);
++	ret = ret ?: DCS(a, 0xb0, 0x10);
++	ret = ret ?: DCS(a, 0xb5, 0xa0);
++	ret = ret ?: DCS(a, 0xc4, 0x03);
++	ret = ret ?: DCS(a, 0xf6, 0x42, 0x57, 0x37, 0x00, 0xaa, 0xcc, 0xd0,
++			 0x00, 0x00);
++	ret = ret ?: DCS(a, 0xf9, 0x03);
++	ret = ret ?: DCS(a, 0xc2, 0x00, 0x00, 0xd8, 0xd8, 0x00, 0x80, 0x2b,
++			 0x05, 0x08, 0x0e, 0x07, 0x0b, 0x05, 0x0d, 0x0a, 0x15,
++			 0x13, 0x20, 0x1e);
++	ret = ret ?: DCS(a, 0xf0, 0xa5, 0xa5);
++	if (ret)
++		return ret;
++	msleep(80);
++	ret = DCS(a, 0x35, 0x00);
++	ret = ret ?: DCS(a, 0x36, 0x08);
++	ret = ret ?: DCS(a, 0x53, 0x20);
++	ret = ret ?: DCS(a, 0x29);
++	usleep_range(5000, 6000);
++	return ret;
++}
++
 +static int update(struct backlight_device *bd)
 +{
 +	struct angler *a = bl_get_data(bd);
 +	int level = backlight_get_brightness(bd);
++	u8 brightness[] = { 0x51, level };
 +	int ret;
 +
 +	if (!READ_ONCE(a->started))
 +		return -EAGAIN;
 +	if (!level) {
-+		if (a->need_on && bd->props.power != BACKLIGHT_POWER_ON)
++		if (a->blanked && bd->props.power != BACKLIGHT_POWER_ON)
 +			return 0;
 +		/* Even a lost completion might have blanked the panel. */
 +		a->need_on = true;
-+		ret = send_cmd(a, 0x28, 0);
++		ret = DCS(a, 0x28);
 +		msleep(60);
 +		/* bl_power rolls back on failure, so an explicit unblank
 +		 * request may be elided by the core. Try to undo a lost completion.
 +		 */
-+		if (ret && !send_cmd(a, 0x29, 0)) {
++		if (ret && !DCS(a, 0x29))
 +			usleep_range(5000, 6000);
-+			a->need_on = false;
-+		}
++		a->blanked = !ret;
 +		return ret;
 +	}
 +	if (a->need_on) {
-+		ret = send_cmd(a, 0x29, 0);
-+		usleep_range(5000, 6000);
++		ret = panel_on(a);
 +		if (ret)
 +			return ret;
 +		a->need_on = false;
++		a->blanked = false;
 +	}
-+	ret = send_cmd(a, 0x51, level);
++	ret = send_cmd(a, brightness, sizeof(brightness));
 +	usleep_range(1000, 1500);
 +	return ret;
 +}
@@ -167,6 +209,8 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	if (!live(a->left) || !live(a->right))
 +		return -ENODEV;
 +	spin_lock_init(&a->lock);
++	/* The panel may have lost LK's setup before we got here. */
++	a->need_on = true;
 +	hrtimer_setup(&a->timer, refresh, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 +	platform_set_drvdata(pdev, a);
 +	ret = devm_add_action_or_reset(dev, stop, &a->timer);
@@ -192,7 +236,7 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +builtin_platform_driver(angler_driver);
 --- /dev/null
 +++ b/drivers/video/backlight/angler-dcs.h
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,134 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* MSM8994 6G offsets from the physical host base (XML + 4). */
 +#define CTRL		0x004
@@ -249,10 +293,25 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +/* Like mdss_dsi_cmd_dma_tpg_tx, with no IRQ handler or memory DMA.
 + * LK leaves software trigger selected and both command links enabled.
 + */
-+static int transfer(void __iomem *h, void __iomem *right, u32 packet)
++static int transfer(void __iomem *h, void __iomem *right, const u8 *cmd,
++		    size_t cmd_len)
 +{
 +	u32 dma, len, masks, v, tpg = readl(h + TPG);
++	u32 packet[8] = {};
++	unsigned int i, bytes = 4;
 +	int ret;
++
++	/* Last packet, VC0: DCS short write (0 or 1 parameter) or long write */
++	if (cmd_len <= 2) {
++		packet[0] = BIT(31) | (cmd_len == 2 ? 0x15 : 0x05) << 16 |
++			    (cmd_len == 2 ? cmd[1] << 8 : 0) | cmd[0];
++	} else {
++		if (cmd_len > sizeof(packet) - 4)
++			return -EINVAL;
++		packet[0] = BIT(31) | BIT(30) | 0x39 << 16 | cmd_len;
++		memcpy(&packet[1], cmd, cmd_len);
++		bytes += ALIGN(cmd_len, 4);
++	}
 +
 +	if (!live(h) || !live(right) || readl(h + TRIGGER) != 4 ||
 +	    (tpg & 3) || readl(h + DMA_CTRL) != 0x14000000)
@@ -273,9 +332,9 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +
 +	writel(dma & ~BIT(26), h + DMA_CTRL); /* HS */
 +	writel(0x30006, h + TPG);
-+	writel(packet, h + DATA);
-+	writel(0, h + DATA); /* FIFO requires pairs of words */
-+	writel(4, h + DMA_LEN);
++	for (i = 0; i < ALIGN(bytes, 8) / 4; i++) /* FIFO takes pairs of words */
++		writel(packet[i], h + DATA);
++	writel(bytes, h + DMA_LEN);
 +	writel(1, h + DMA_GO);
 +	ret = readl_poll_timeout(h + INTR, v, v & (DMA_DONE | HOST_ERROR),
 +				 25, 25000);
@@ -311,13 +370,6 @@ setup and exclude paired CTL_START writes while sending HS FIFO commands.
 +	    readl(h + TPG) != tpg || link_error(h) || link_error(right))
 +		return -EIO;
 +	return ret;
-+}
-+
-+static u32 short_write(unsigned int cmd, unsigned int level)
-+{
-+	/* Last packet, VC0, DCS short write with zero or one parameter. */
-+	return BIT(31) | ((cmd == 0x51 ? 0x15 : 0x05) << 16) |
-+	       (level << 8) | cmd;
 +}
 --- a/drivers/video/backlight/Makefile
 +++ b/drivers/video/backlight/Makefile
