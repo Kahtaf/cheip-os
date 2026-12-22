@@ -5,11 +5,14 @@ What: describe the framebuffer the bootloader leaves running in
 cont_splash_mem, at 720x1280 XRGB8888 upscaled 2x by MDP, with the MDSS clocks and GDSC it needs.
 Why: mainline has no MDSS/DSI panel support for angler, so without this
 the screen stays black. Same approach as msm8992-xiaomi-libra.
+MMSS_S0_AXI is the display's way to memory. Nothing else holds it: the camera
+driver takes it and lets it go, which turned the picture black while the
+panel and the display controller still looked fine.
 How tested: temporary fastboot boot on a Nexus 6P (see README).
 ---
 --- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 10:26:08
 +++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts	2026-12-19 10:26:08
-@@ -24,7 +24,34 @@
+@@ -24,7 +24,35 @@
  	};
  
  	chosen {
@@ -38,7 +41,8 @@ How tested: temporary fastboot boot on a Nexus 6P (see README).
 +				 <&mmcc MDSS_MDP_CLK>,
 +				 <&mmcc MDSS_BYTE0_CLK>,
 +				 <&mmcc MDSS_PCLK0_CLK>,
-+				 <&mmcc MDSS_ESC0_CLK>;
++				 <&mmcc MDSS_ESC0_CLK>,
++				 <&mmcc MMSS_S0_AXI_CLK>;
 +			power-domains = <&mmcc MDSS_GDSC>;
 +		};
  	};

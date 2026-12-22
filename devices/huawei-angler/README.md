@@ -17,7 +17,7 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Bluetooth | same chip: turns on and finds devices from Settings (`kernel/0032`, `0033`, `0035`) |
 | Cameras | front IMX179 (8 MP), rear IMX377 (12 MP): preview at about 20 fps, photos, video ([camera.md](camera.md)) |
 | Speakers | Q6 DSP and two MAX98925 ([audio.md](audio.md)), checked by hardware pointer |
-| Brightness | DCS commands to the panel (`kernel/0070`): every wake runs the stock panel start sequence, about 0.1 s |
+| Brightness | DCS commands to the panel (`kernel/0070`): the panel sleeps with the screen off, and every wake runs the stock start sequence |
 | Sensors | accelerometer and gyroscope through the NanoHub ([sensors-modem.md](sensors-modem.md)) |
 | Vibration, clock | PMI8994 motor, felt by the accelerometer (`kernel/0030`, `0031`); PMIC RTC |
 | Power key, USB | USB gadget: network and a serial console |
@@ -32,8 +32,17 @@ reads zero, `kernel/0016`).
 
 The panel once lost its settings while running: black screen, then red and
 blue swapped. The cause is unknown. A forced panel reset shows the same fault,
-and the next wake now repairs it. If it happens with the screen on, press Power
-twice.
+and the driver recovers from it: it sets the panel up at start and on every wake, reads its
+power mode every two seconds while the screen is on, and sets it up again if
+it dropped out. `/sys/class/backlight/angler/device/stats` counts frames,
+packets, errors and repairs.
+
+The display reads memory through `MMSS_S0_AXI`, and `kernel/0001` holds that
+clock. Without it the camera driver turned it off while starting, and the
+screen went black as Cheip OS came up. The panel still answered that it was on and the
+display controller still finished frames, so neither proves a picture. The
+battery current does: a white screen draws about 370 mA more than a black one at full
+brightness.
 
 Not checked by a person yet: speaker sound beyond the lock clicks, brightness,
 pairing a Bluetooth device, auto-rotate, and a rear photo of a lit scene. The
@@ -103,7 +112,12 @@ The way back: flash a factory image from Google (`flash-all`).
 - There is no thermal governor and no CPU temperature reading: the A53
   cores run at 1555.2 MHz all the time (`echo 960 > /etc/angler-mhz` for
   less, `touch /etc/angler-768` to stay at the boot clock).
-- GPU power stays on at a fixed operating point. There is no working GPU
+- A computer's USB port gives at most 500 mA. Connected to Wi-Fi, the battery
+  gained about 20 mA with the screen off and lost about 200 mA with it on. Use a
+  wall charger to fill it.
+- Wi-Fi power save stays on whatever Cheip OS asks for (`kernel/0036`):
+  without it the idle phone draws 230 mA more.
+- GPU power stays on at a fixed operating point (about 37 mA idle). There is no working GPU
   thermal throttling. Use /etc/angler-gpu-off to skip GPU startup.
 
 ## Next
