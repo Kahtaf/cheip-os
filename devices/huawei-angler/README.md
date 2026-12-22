@@ -17,7 +17,7 @@ Tested on one ANGLER-VN2 (board-id 8023), mainline Linux 6.16.
 | Bluetooth | same chip: turns on and finds devices from Settings (`kernel/0032`, `0033`, `0035`) |
 | Cameras | front IMX179 (8 MP), rear IMX377 (12 MP): preview at about 20 fps, photos, video ([camera.md](camera.md)) |
 | Speakers | Q6 DSP and two MAX98925 ([audio.md](audio.md)), checked by hardware pointer |
-| Brightness | DCS commands to the panel (`kernel/0070`): 210 commands without a link error at 60 Hz |
+| Brightness | DCS commands to the panel (`kernel/0070`): every wake runs the stock panel start sequence, about 0.1 s |
 | Sensors | accelerometer and gyroscope through the NanoHub ([sensors-modem.md](sensors-modem.md)) |
 | Vibration, clock | PMI8994 motor, felt by the accelerometer (`kernel/0030`, `0031`); PMIC RTC |
 | Power key, USB | USB gadget: network and a serial console |
@@ -30,7 +30,12 @@ stabilizer and flash, suspend, cpufreq, the A57 cores, a calibrated fuel
 gauge (the percentage is estimated from the battery voltage while the gauge
 reads zero, `kernel/0016`).
 
-Not checked by a person yet: how the speakers sound, how brightness looks,
+The panel once lost its settings while running: black screen, then red and
+blue swapped. The cause is unknown. A forced panel reset shows the same fault,
+and the next wake now repairs it. If it happens with the screen on, press Power
+twice.
+
+Not checked by a person yet: speaker sound beyond the lock clicks, brightness,
 pairing a Bluetooth device, auto-rotate, and a rear photo of a lit scene. The
 light sensor has only ever read 0 lux.
 
