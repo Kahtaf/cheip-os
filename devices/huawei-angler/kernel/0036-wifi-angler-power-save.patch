@@ -1,0 +1,33 @@
+From: Cheip OS angler port
+Subject: [PATCH] wifi: brcmfmac: keep power save on for the Nexus 6P
+
+What: a request to turn power save off keeps the fast mode (PM_FAST).
+Why: Cheip OS turns it off for all phones because of a wcn36xx firmware bug.
+Here that costs 230 mA at the battery with nothing to send: the phone lost
+charge on a 500 mA USB port even with the screen off.
+How tested: battery current on ANGLER-VN2, screen off, associated at 5 GHz:
+-351 mA with power save off, -119 mA on, -110 mA with Wi-Fi off.
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/etherdevice.h>
++#include <linux/of.h>
+ #include <linux/module.h>
+ #include <linux/vmalloc.h>
+ #include <net/cfg80211.h>
+@@ -3284,6 +3285,12 @@
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
++	/* Without power save the BCM4358 on the Nexus 6P takes 230 mA more from
++	 * the battery while idle. PM_FAST leaves power save during traffic.
++	 */
++	if (!enabled && of_machine_is_compatible("huawei,angler"))
++		enabled = true;
++
+ 	/*
+ 	 * Powersave enable/disable request is coming from the
+ 	 * cfg80211 even before the interface is up. In that
