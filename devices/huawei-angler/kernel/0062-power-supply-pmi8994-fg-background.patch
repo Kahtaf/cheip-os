@@ -1,0 +1,218 @@
+From: Cheip OS angler port
+Subject: [PATCH] power: supply: sample the PMI8994 gauge in the background
+
+The gauge grants access to its SRAM once per measuring cycle, so each
+value read there can wait 1.5 s. A battery uevent reads several of them:
+10.4 s on the phone, with a udev worker or a sysfs reader asleep in D
+state all that time. Read temperature, voltage and current under one
+grant every 10 s and answer from the copy, as the stock driver does.
+
+How tested: on ANGLER-VN2 a battery uevent takes 10 ms instead of 10.4 s,
+values keep updating and udev settles at once.
+---
+--- a/drivers/power/supply/qcom_smbb.c
++++ b/drivers/power/supply/qcom_smbb.c
+@@ -1036,7 +1036,9 @@
+  * Use the boot firmware's profile. Never write SRAM or restart the gauge.
+  */
+ #include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/iopoll.h>
++#include <linux/workqueue.h>
+ 
+ #define FG_SOC_BASE			0x4000
+ #define FG_BATT_BASE			0x4100
+@@ -1072,37 +1074,25 @@
+ #define FULL_SOC_RAW			0xff
+ 
+ #define MAX_SOC_TRIES			5
++#define FG_SAMPLE_PERIOD		(10 * HZ)
+ 
+ struct pmi8994_fg {
+ 	struct regmap *regmap;
+-	struct mutex lock;
+ 	struct power_supply *psy;
++	struct delayed_work work;
++	/* Last SRAM sample. The lock is never held across a hardware access. */
++	struct mutex lock;
++	u16 temp, voltage, current_raw;
++	int err;
+ };
+ 
+ static int fg_read_u16_sram(struct pmi8994_fg *fg, u16 address, int offset,
+ 			    u16 *out)
+ {
+-	unsigned int sts;
+ 	u8 buf[2];
+-	int rc, release, i = 0;
++	int rc, i = 0;
+ 
+-	/* Current starts at byte 3 and spans two words. Keep one grant. */
+-	mutex_lock(&fg->lock);
+-	rc = regmap_set_bits(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CFG,
+-			     RIF_MEM_ACCESS_REQ);
+-	if (rc)
+-		goto unlock;
+-
+-	rc = regmap_read_poll_timeout(fg->regmap, FG_MEMIF_BASE + REG_INT_RT_STS,
+-				      sts, sts & MEM_AVAIL_BIT, 1500, 1500000);
+-	if (rc)
+-		goto release;
+-
+-	/* Single word read mode, no burst and no write enable. */
+-	rc = regmap_write(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CTL, 0);
+-	if (rc)
+-		goto release;
+-
++	/* Current starts at byte 3 and spans two words. */
+ 	while (i < 2) {
+ 		u8 addr[] = { address & 0xff, address >> 8 };
+ 		int chunk = min(2 - i, 4 - offset);
+@@ -1110,22 +1100,80 @@
+ 		rc = regmap_bulk_write(fg->regmap, FG_MEMIF_BASE + MEM_INTF_ADDR_LSB,
+ 				       addr, sizeof(addr));
+ 		if (rc)
+-			goto release;
++			return rc;
+ 		rc = regmap_bulk_read(fg->regmap, FG_MEMIF_BASE + MEM_INTF_RD_DATA0 + offset,
+ 				      &buf[i], chunk);
+ 		if (rc)
+-			goto release;
++			return rc;
+ 		address += 4;
+ 		offset = 0;
+ 		i += chunk;
+ 	}
+ 	*out = buf[0] | (buf[1] << 8);
+-release:
++	return 0;
++}
++
++/*
++ * The gauge grants SRAM access once per fuel gauge cycle, so a request can
++ * wait about 1.5 s. Read every value under one grant, from the worker (or
++ * probe, before the worker starts), and let get_property use the copy.
++ */
++static int fg_sample(struct pmi8994_fg *fg, u16 *integrity)
++{
++	u16 temp = 0, voltage = 0, current_raw = 0;
++	unsigned int sts;
++	int rc, release;
++
++	rc = regmap_set_bits(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CFG,
++			     RIF_MEM_ACCESS_REQ);
++	if (rc)
++		goto store;
++	rc = regmap_read_poll_timeout(fg->regmap, FG_MEMIF_BASE + REG_INT_RT_STS,
++				      sts, sts & MEM_AVAIL_BIT, 1500, 1500000);
++	/* Single word read mode, no burst and no write enable. */
++	if (!rc)
++		rc = regmap_write(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CTL, 0);
++	if (!rc)
++		rc = fg_read_u16_sram(fg, BATT_TEMP_ADDR, BATT_TEMP_OFF, &temp);
++	if (!rc)
++		rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, VOLTAGE_OFF, &voltage);
++	if (!rc)
++		rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, CURRENT_OFF, &current_raw);
++	if (!rc && integrity)
++		rc = fg_read_u16_sram(fg, PROFILE_INTEGRITY_REG, 0, integrity);
+ 	release = regmap_clear_bits(fg->regmap, FG_MEMIF_BASE + MEM_INTF_CFG,
+ 				    RIF_MEM_ACCESS_REQ);
+ 	if (!rc)
+ 		rc = release;
+-unlock:
++store:
++	mutex_lock(&fg->lock);
++	fg->err = rc;
++	if (!rc) {
++		fg->temp = temp;
++		fg->voltage = voltage;
++		fg->current_raw = current_raw;
++	}
++	mutex_unlock(&fg->lock);
++	return rc;
++}
++
++static void fg_work(struct work_struct *work)
++{
++	struct pmi8994_fg *fg = container_of(to_delayed_work(work),
++					     struct pmi8994_fg, work);
++
++	fg_sample(fg, NULL);
++	queue_delayed_work(system_freezable_power_efficient_wq, &fg->work,
++			   FG_SAMPLE_PERIOD);
++}
++
++static int fg_cached(struct pmi8994_fg *fg, const u16 *value, u16 *raw)
++{
++	int rc;
++
++	mutex_lock(&fg->lock);
++	rc = fg->err;
++	*raw = *value;
+ 	mutex_unlock(&fg->lock);
+ 	return rc;
+ }
+@@ -1153,7 +1201,7 @@
+ 	u16 raw;
+ 	int rc;
+ 
+-	rc = fg_read_u16_sram(fg, BATT_TEMP_ADDR, BATT_TEMP_OFF, &raw);
++	rc = fg_cached(fg, &fg->temp, &raw);
+ 	if (rc)
+ 		return rc;
+ 	*temp = (raw * TEMP_LSB_16B / 1000) - DECIKELVIN;
+@@ -1165,7 +1213,7 @@
+ 	u16 raw;
+ 	int rc;
+ 
+-	rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, VOLTAGE_OFF, &raw);
++	rc = fg_cached(fg, &fg->voltage, &raw);
+ 	if (rc)
+ 		return rc;
+ 	*uv = div_u64((u64)raw * LSB_16B_NUM, LSB_16B_DEN);
+@@ -1210,7 +1258,7 @@
+ 	s16 sraw;
+ 	int rc;
+ 
+-	rc = fg_read_u16_sram(fg, VOLTAGE_ADDR, CURRENT_OFF, &raw);
++	rc = fg_cached(fg, &fg->current_raw, &raw);
+ 	if (rc)
+ 		return rc;
+ 	sraw = (s16)raw;
+@@ -1297,8 +1345,8 @@
+ 	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
+ 	struct pmi8994_fg *fg;
+ 	unsigned int base, subtype;
+-	u16 integrity;
+-	int irq, rc, i;
++	u16 integrity = 0;
++	int irq, rc, i, sample;
+ 	static const struct {
+ 		u16 addr;
+ 		u8 subtype;
+@@ -1329,6 +1377,8 @@
+ 	irq = platform_get_irq_byname(pdev, "soc-delta");
+ 	if (irq < 0)
+ 		return irq;
++	/* Have values ready before anyone can ask for them. */
++	sample = fg_sample(fg, &integrity);
+ 	cfg.drv_data = fg;
+ 	fg->psy = devm_power_supply_register(dev, &fg_desc, &cfg);
+ 	if (IS_ERR(fg->psy))
+@@ -1338,9 +1388,13 @@
+ 				       "soc-delta", fg->psy);
+ 	if (rc)
+ 		return dev_err_probe(dev, rc, "soc-delta IRQ failed\n");
+-	rc = fg_read_u16_sram(fg, PROFILE_INTEGRITY_REG, 0, &integrity);
++	rc = devm_delayed_work_autocancel(dev, &fg->work, fg_work);
++	if (rc)
++		return rc;
++	queue_delayed_work(system_freezable_power_efficient_wq, &fg->work,
++			   FG_SAMPLE_PERIOD);
+ 	dev_info(dev, "PMI8994 fuel gauge, retained profile integrity=%d raw MSOC=%d\n",
+-		 rc ? rc : !!(integrity & BIT(0)), fg_get_monotonic_soc(fg));
++		 sample ?: !!(integrity & BIT(0)), fg_get_monotonic_soc(fg));
+ 
+ 	return 0;
+ }

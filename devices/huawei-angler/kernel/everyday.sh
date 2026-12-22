@@ -5,7 +5,7 @@ everyday_patch() {
 		004[23456]-*.patch) [ "${GPU_UI:-0}" = 1 ]; return ;;
 		0070-angler-backlight.patch) return 0 ;;
 		005[012358]-*.patch|0059-audio-[12]-*.patch) return 0 ;;
-		003[0-5]-*.patch|0039-angler-usb-icl.patch|004[01]-*.patch|0060-angler-nanohub.patch|0061-iio-angler-nanohub.patch) return 0 ;;
+		003[0-5]-*.patch|0039-angler-usb-icl.patch|004[01]-*.patch|0060-angler-nanohub.patch|0061-iio-angler-nanohub.patch|0062-power-supply-pmi8994-fg-background.patch) return 0 ;;
 		*) return 1 ;;
 	esac
 }
