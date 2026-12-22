@@ -166,6 +166,9 @@ done ) &
 if [ -x /usr/local/sbin/angler-rtc ]; then
 	[ -s /var/lib/cheip/rtc-offset ] && /usr/local/sbin/angler-rtc restore >/dev/null 2>&1 &&
 		log "clock from the RTC: $(date)"
+	# OpenRC's hwclock would then set the RTC's own time, in 1970
+	grep -q '^clock_hctosys="NO"' /etc/conf.d/hwclock 2>/dev/null ||
+		printf 'clock_hctosys="NO"\nclock_systohc="NO"\n' >> /etc/conf.d/hwclock
 	mkdir -p /etc/local.d
 	[ -e /etc/local.d/angler-rtc.stop ] || printf '#!/bin/sh\n/usr/local/sbin/angler-rtc save\n' > /etc/local.d/angler-rtc.stop
 	chmod 755 /etc/local.d/angler-rtc.stop
