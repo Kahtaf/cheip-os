@@ -11,12 +11,17 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 
 With the screen off, put the panel to sleep and stop sending frames.
 
+Set the panel up as soon as init hands over, whatever state the bootloader
+left. While the screen is on, read the panel's power mode (0x0a) every two
+seconds, as the stock ESD check does (0x9c), and set it up again if it
+dropped out. Measured: 0x9c on, 0x98 display off, 0x08 after a reset.
+
 Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 100 mA votes, so nothing else can turn them off or to low power.
 
 --- /dev/null
 +++ b/drivers/video/backlight/angler.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,337 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* VN2 simpledrm only. LK owns panel setup, routing and clocks. */
 +#include <linux/backlight.h>
@@ -25,6 +30,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
 +#include "angler-dcs.h"
 +
 +struct angler {
@@ -32,8 +38,11 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	struct hrtimer timer;
 +	spinlock_t lock;
 +	bool started, command, need_on, blanked;
-+	unsigned long kicks, errors, packets;
++	unsigned long kicks, errors, packets, repairs;
++	unsigned int unread;
 +	ktime_t slept;
++	struct backlight_device *bd;
++	struct delayed_work check;
 +};
 +
 +static enum hrtimer_restart refresh(struct hrtimer *timer)
@@ -56,7 +65,8 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +/* Backlight core serializes updates. Skip timer ticks during a transfer,
 + * including the wait for the previous paired frame to drain.
 + */
-+static int send_cmd(struct angler *a, const u8 *cmd, size_t len)
++static int send(struct angler *a, const u32 *packet, unsigned int bytes,
++		u8 *reply)
 +{
 +	int ret;
 +
@@ -65,7 +75,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	spin_unlock_irq(&a->lock);
 +	/* Let the just-posted CTL_START reach both hosts before polling. */
 +	usleep_range(100, 200);
-+	ret = transfer(a->left, a->right, cmd, len);
++	ret = transfer(a->left, a->right, packet, bytes, reply);
 +	spin_lock_irq(&a->lock);
 +	a->command = false;
 +	if (ret)
@@ -74,6 +84,33 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +		a->packets++;
 +	spin_unlock_irq(&a->lock);
 +	return ret;
++}
++
++/* Last packet, VC0: DCS short write (0 or 1 parameter) or long write */
++static int send_cmd(struct angler *a, const u8 *cmd, size_t len)
++{
++	u32 packet[8] = {};
++
++	if (len <= 2) {
++		packet[0] = BIT(31) | (len == 2 ? 0x15 : 0x05) << 16 |
++			    (len == 2 ? cmd[1] << 8 : 0) | cmd[0];
++		return send(a, packet, 4, NULL);
++	}
++	if (len > sizeof(packet) - 4)
++		return -EINVAL;
++	packet[0] = BIT(31) | BIT(30) | 0x39 << 16 | len;
++	memcpy(&packet[1], cmd, len);
++	return send(a, packet, 4 + ALIGN(len, 4), NULL);
++}
++
++/* DCS get_power_mode, one byte back after a bus turnaround */
++static int power_mode(struct angler *a, u8 *mode)
++{
++	/* The FIFO takes pairs of words */
++	u32 size[2] = { BIT(31) | 0x37 << 16 | 1 };
++	u32 read[2] = { BIT(31) | BIT(29) | 0x06 << 16 | 0x0a };
++
++	return send(a, size, 4, NULL) ?: send(a, read, 4, mode);
 +}
 +
 +#define DCS(a, ...) ({						\
@@ -120,6 +157,8 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	return ret;
 +}
 +
++#define CHECK_EVERY (2 * HZ)
++
 +static int update(struct backlight_device *bd)
 +{
 +	struct angler *a = bl_get_data(bd);
@@ -147,6 +186,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +		/* Panel asleep and no more frames: a dark screen was still being
 +		 * fed 60 frames a second. A failed 0x10 only costs power.
 +		 */
++		cancel_delayed_work(&a->check);
 +		hrtimer_cancel(&a->timer);
 +		DCS(a, 0x10);
 +		a->slept = ktime_get();
@@ -162,10 +202,40 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +			return ret;
 +		a->need_on = false;
 +		a->blanked = false;
++		a->unread = 0;
++		mod_delayed_work(system_wq, &a->check, CHECK_EVERY);
 +	}
 +	ret = send_cmd(a, brightness, sizeof(brightness));
 +	usleep_range(1000, 1500);
 +	return ret;
++}
++
++static void check(struct work_struct *work)
++{
++	struct angler *a = container_of(to_delayed_work(work), struct angler, check);
++	struct backlight_device *bd = a->bd;
++	u8 mode = 0;
++	int ret;
++
++	mutex_lock(&bd->update_lock);
++	if (a->blanked || a->need_on)
++		goto unlock;
++	ret = power_mode(a, &mode);
++	if (!ret && mode == 0x9c) {
++		a->unread = 0;
++	} else if (!ret || ++a->unread == 3) {
++		u8 brightness[] = { 0x51, backlight_get_brightness(bd) };
++
++		dev_warn(&bd->dev, "panel lost (mode %#x, %d), setting it up again\n",
++			 mode, ret);
++		a->unread = 0;
++		a->repairs++;
++		if (!panel_on(a))
++			send_cmd(a, brightness, sizeof(brightness));
++	}
++	mod_delayed_work(system_wq, &a->check, CHECK_EVERY);
++unlock:
++	mutex_unlock(&bd->update_lock);
 +}
 +
 +static const struct backlight_ops ops = { .update_status = update };
@@ -177,6 +247,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +			   const char *buf, size_t count)
 +{
 +	struct angler *a = dev_get_drvdata(dev);
++	bool first = false;
 +
 +	if (!sysfs_streq(buf, "1"))
 +		return -EINVAL;
@@ -184,8 +255,11 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	if (!a->started) {
 +		WRITE_ONCE(a->started, true);
 +		hrtimer_start(&a->timer, ns_to_ktime(0), HRTIMER_MODE_REL);
++		first = true;
 +	}
 +	spin_unlock_irq(&a->lock);
++	if (first)
++		backlight_update_status(a->bd);
 +	return count;
 +}
 +static DEVICE_ATTR_WO(start);
@@ -194,14 +268,15 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +			  char *buf)
 +{
 +	struct angler *a = dev_get_drvdata(dev);
-+	unsigned long kicks, packets, errors;
++	unsigned long kicks, packets, errors, repairs;
 +
 +	spin_lock_irq(&a->lock);
 +	kicks = a->kicks;
 +	packets = a->packets;
 +	errors = a->errors;
++	repairs = a->repairs;
 +	spin_unlock_irq(&a->lock);
-+	return sysfs_emit(buf, "%lu %lu %lu\n", kicks, packets, errors);
++	return sysfs_emit(buf, "%lu %lu %lu %lu\n", kicks, packets, errors, repairs);
 +}
 +static DEVICE_ATTR_RO(stats);
 +
@@ -212,7 +287,10 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +
 +static void stop(void *data)
 +{
-+	hrtimer_cancel(data);
++	struct angler *a = data;
++
++	cancel_delayed_work_sync(&a->check);
++	hrtimer_cancel(&a->timer);
 +}
 +
 +/* LK left these on. Stock votes 100 mA on each while the panel is up. */
@@ -256,11 +334,15 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	a->need_on = true;
 +	hrtimer_setup(&a->timer, refresh, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 +	platform_set_drvdata(pdev, a);
-+	ret = devm_add_action_or_reset(dev, stop, &a->timer);
++	INIT_DELAYED_WORK(&a->check, check);
++	ret = devm_add_action_or_reset(dev, stop, a);
 +	if (ret)
 +		return ret;
 +	bd = devm_backlight_device_register(dev, "angler", dev, a, &ops, &props);
-+	return PTR_ERR_OR_ZERO(bd);
++	if (IS_ERR(bd))
++		return PTR_ERR(bd);
++	a->bd = bd;
++	return 0;
 +}
 +
 +static const struct of_device_id matches[] = {
@@ -279,7 +361,7 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +builtin_platform_driver(angler_driver);
 --- /dev/null
 +++ b/drivers/video/backlight/angler-dcs.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,137 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* MSM8994 6G offsets from the physical host base (XML + 4). */
 +#define CTRL		0x004
@@ -293,12 +375,15 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +#define TIMEOUT_ERR	0x0c0
 +#define TRIGGER		0x084
 +#define DMA_GO		0x090
++#define REPLY		0x06c
 +#define INTR		0x110
 +#define TPG		0x15c
 +#define DATA		0x17c
++#define REPLY_CTRL	0x1d4
 +#define FIFO_RESET	0x1ec
 +
 +#define DMA_DONE	BIT(0)
++#define BTA_DONE	BIT(20)
 +#define HOST_ERROR	BIT(24)
 +#define W1C_STATUS	0x01110501
 +#define HS_EMPTY	0x11110000
@@ -336,25 +421,13 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +/* Like mdss_dsi_cmd_dma_tpg_tx, with no IRQ handler or memory DMA.
 + * LK leaves software trigger selected and both command links enabled.
 + */
-+static int transfer(void __iomem *h, void __iomem *right, const u8 *cmd,
-+		    size_t cmd_len)
++static int transfer(void __iomem *h, void __iomem *right, const u32 *packet,
++		    unsigned int bytes, u8 *reply)
 +{
 +	u32 dma, len, masks, v, tpg = readl(h + TPG);
-+	u32 packet[8] = {};
-+	unsigned int i, bytes = 4;
++	u32 done = reply ? BTA_DONE : DMA_DONE;
++	unsigned int i;
 +	int ret;
-+
-+	/* Last packet, VC0: DCS short write (0 or 1 parameter) or long write */
-+	if (cmd_len <= 2) {
-+		packet[0] = BIT(31) | (cmd_len == 2 ? 0x15 : 0x05) << 16 |
-+			    (cmd_len == 2 ? cmd[1] << 8 : 0) | cmd[0];
-+	} else {
-+		if (cmd_len > sizeof(packet) - 4)
-+			return -EINVAL;
-+		packet[0] = BIT(31) | BIT(30) | 0x39 << 16 | cmd_len;
-+		memcpy(&packet[1], cmd, cmd_len);
-+		bytes += ALIGN(cmd_len, 4);
-+	}
 +
 +	if (!live(h) || !live(right) || readl(h + TRIGGER) != 4 ||
 +	    (tpg & 3) || readl(h + DMA_CTRL) != 0x14000000)
@@ -368,10 +441,14 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +	dma = readl(h + DMA_CTRL);
 +	len = readl(h + DMA_LEN);
 +	masks = readl(h + INTR) & ~W1C_STATUS;
-+	/* Acknowledge only DMA_DONE. Frame status (0x500) may change. */
-+	writel(masks | DMA_DONE, h + INTR);
-+	if (readl(h + INTR) & (DMA_DONE | HOST_ERROR))
++	/* Acknowledge only our bits. Frame status (0x500) may change. */
++	writel(masks | DMA_DONE | done, h + INTR);
++	if (readl(h + INTR) & (DMA_DONE | done | HOST_ERROR))
 +		return -EIO;
++	if (reply) {
++		writel(1, h + REPLY_CTRL);
++		writel(0, h + REPLY_CTRL);
++	}
 +
 +	writel(dma & ~BIT(26), h + DMA_CTRL); /* HS */
 +	writel(0x30006, h + TPG);
@@ -379,12 +456,20 @@ Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
 +		writel(packet[i], h + DATA);
 +	writel(bytes, h + DMA_LEN);
 +	writel(1, h + DMA_GO);
-+	ret = readl_poll_timeout(h + INTR, v, v & (DMA_DONE | HOST_ERROR),
++	ret = readl_poll_timeout(h + INTR, v, v & (done | HOST_ERROR),
 +				 25, 25000);
 +	if (v & HOST_ERROR)
 +		ret = -EIO;
 +	if (!ret)
 +		ret = idle(h);
++	if (!ret && reply) {
++		v = readl(h + REPLY);
++		/* DCS short read response, one byte */
++		if (v >> 24 == 0x21)
++			*reply = v >> 16;
++		else
++			ret = -EPROTO;
++	}
 +
 +	/* Only clear faults observed after our clean preflight. Leave
 +	 * inherited errors untouched. Permit an unblank retry after EIO.
