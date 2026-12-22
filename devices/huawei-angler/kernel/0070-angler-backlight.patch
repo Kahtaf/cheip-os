@@ -9,9 +9,12 @@ swaps red and blue. So send the stock power-on sequence on every unblank
 and on the first update after boot. Tested by pulsing the panel's reset
 GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 
+Hold the panel's three supplies (stock vdd, vddio, vci) with the stock
+100 mA votes, so nothing else can turn them off or to low power.
+
 --- /dev/null
 +++ b/drivers/video/backlight/angler.c
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,239 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* VN2 simpledrm only. LK owns panel setup, routing and clocks. */
 +#include <linux/backlight.h>
@@ -19,6 +22,7 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 +#include <linux/iopoll.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
 +#include "angler-dcs.h"
 +
 +struct angler {
@@ -188,8 +192,16 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 +	hrtimer_cancel(data);
 +}
 +
++/* LK left these on. Stock votes 100 mA on each while the panel is up. */
++static const struct regulator_bulk_data panel_supplies[] = {
++	{ .supply = "vdd", .init_load_uA = 100000 },
++	{ .supply = "vddio", .init_load_uA = 100000 },
++	{ .supply = "vci", .init_load_uA = 100000 },
++};
++
 +static int angler_probe(struct platform_device *pdev)
 +{
++	struct regulator_bulk_data *supplies;
 +	struct device *dev = &pdev->dev;
 +	struct backlight_properties props = {
 +		.type = BACKLIGHT_RAW, .max_brightness = 255, .brightness = 128,
@@ -208,6 +220,14 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 +		return -ENODEV;
 +	if (!live(a->left) || !live(a->right))
 +		return -ENODEV;
++	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(panel_supplies),
++					    panel_supplies, &supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "panel supplies\n");
++	/* Never switched off: the picture LK left needs them. */
++	ret = regulator_bulk_enable(ARRAY_SIZE(panel_supplies), supplies);
++	if (ret)
++		return ret;
 +	spin_lock_init(&a->lock);
 +	/* The panel may have lost LK's setup before we got here. */
 +	a->need_on = true;
@@ -401,7 +421,7 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
  	depends on FB_ATMEL
 --- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-camera.dts
-@@ -1,6 +1,16 @@
+@@ -1,9 +1,34 @@
  // SPDX-License-Identifier: GPL-2.0-only
  #include "msm8994-huawei-angler-rev-101.dts"
  #include "angler-nanohub.dtsi"
@@ -412,9 +432,27 @@ GPIO: 0x29 + 0x51 stayed black, this sequence restored picture and colours.
 +		reg = <0 0xfd902000 0 0x400>,
 +		      <0 0xfd998000 0 0x200>,
 +		      <0 0xfd9a0000 0 0x200>;
++		vdd-supply = <&pm8994_l14>;
++		vddio-supply = <&pm8994_l12>;
++		vci-supply = <&pm8994_l19>;
 +	};
 +
 +};
  
  &rpm_requests {
  	regulators-0 {
++		pm8994_l14: l14 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-allow-set-load;
++		};
++
++		pm8994_l19: l19 {
++			regulator-min-microvolt = <3300000>;
++			regulator-max-microvolt = <3300000>;
++			regulator-allow-set-load;
++		};
++
+ 		pm8994_l3: l3 {
+ 			regulator-min-microvolt = <1250000>;
+ 			regulator-max-microvolt = <1250000>;
