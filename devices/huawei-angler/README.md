@@ -51,6 +51,7 @@ computer and a USB cable. Everything on the phone is erased.
    `postmarketos-ui-cheip`, which brings the browser's WebKit, GTK 4 and
    PyGObject, plus `tzdata` for Settings > Date & time) as an ext4 image.
    Include `mesa-dri-gallium mesa-gbm mesa-egl mesa-gles libdrm mesa-utils`.
+   Include the packages from `files/camera-packages` for Camera and its checks.
    With only `cheip-shell` the browser closes at start and the clock
    stays on UTC. Add to it: `files/rootfs-init` as
    `/init`, `out/mem` and `out/cyc` in `/usr/local/bin`, `cpuclk/setfreq.sh`,

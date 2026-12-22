@@ -27,7 +27,7 @@ MK='make ARCH=arm64 LLVM=1 HOSTLDFLAGS=-fuse-ld=lld'
 $MK -s modules_prepare
 cp vmlinux.symvers Module.symvers
 build_camera_modules "$R/ui/camera"
-install -m755 "$D/files/angler-camera.sh" "$R/ui/camera/"
+install -m755 "$D/files/angler-camera.sh" "$D/files/angler-camera-check.sh" "$R/ui/camera/"
 sh "$D/files/angler-sensors-package.sh" "$R/ui"
 sh "$D/files/angler-speaker-package.sh" "$R/ui/audio"
 rm -rf "$W/mx"
@@ -52,7 +52,7 @@ for script in ui-start ui-probe ui-status; do
 	install -m755 "$D/gpu/$script" "$R/ui/$script"
 	"$R/bin/busybox" sh -n "$R/ui/$script"
 done
-# Start outside PID 1 and wait for OpenRC udev before targeted coldplug.
+# Load camera modules in the background and retry udev events across restart.
 sed -i '2i sh /angler-gpu/camera/angler-camera.sh </dev/null >/angler-gpu/camera/trigger.log 2>\&1 \&' "$R/ui/ui-start"
 "$R/bin/busybox" sh -n "$R/ui/ui-start"
 "$R/bin/busybox" sh -n "$R/init"
